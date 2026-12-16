@@ -263,15 +263,16 @@ export function createServer(
   app.get("/v1/models", async (_req, res) => {
     const created = Math.floor(Date.now() / 1000);
     const providers = registry.withAccounts();
-    const lists = await Promise.all(providers.map((p) => p.listModels()));
-    const data = lists.flatMap((models) =>
-      models.map((m) => ({
-        id: m.id,
-        object: "model",
-        created,
-        owned_by: m.owned_by,
-      })),
-    );
+    const lists = await Promise.all(providers.map((p) => p.listModels(config)));
+    const groups = registry
+      .groups()
+      .map((id) => ({ id, owned_by: "auth2api" }));
+    const data = [groups, ...lists].flat().map((m) => ({
+      id: m.id,
+      object: "model",
+      created,
+      owned_by: m.owned_by,
+    }));
     res.json({ object: "list", data });
   });
 

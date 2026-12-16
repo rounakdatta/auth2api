@@ -16,9 +16,9 @@ const CODEX_OAUTH: ProviderOAuthInfo = {
   callbackPath: CODEX_CALLBACK_PATH,
 };
 
-// gpt-5*, o\d* (o3, o4-mini), codex-* — but NOT legacy gpt-3/gpt-4* which the
-// codex backend doesn't serve.
-const MODEL_RE = /^(gpt-5(\.|-)|gpt-5$|o\d|codex-)/i;
+// gpt-5 and later, o\d* (o3, o4-mini), codex-*, gpt-reserve — but NOT legacy
+// gpt-3/gpt-4* which the codex backend doesn't serve.
+const MODEL_RE = /^(gpt-([5-9]|\d{2,})(\.|-|$)|gpt-reserve$|o\d|codex-)/i;
 
 export function buildCodexProvider(authDir: string): Provider {
   const manager = new AccountManager(authDir, {
@@ -48,7 +48,7 @@ export function buildCodexProvider(authDir: string): Provider {
       );
       return { ...token, provider: "codex" };
     },
-    listModels: () => listCodexModels(manager),
+    listModels: (config) => listCodexModels(manager, config),
     callMessages: (opts: UpstreamCallContext) =>
       callCodexResponses({
         body: opts.body,

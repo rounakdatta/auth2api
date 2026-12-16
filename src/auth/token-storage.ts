@@ -81,9 +81,13 @@ export function saveToken(authDir: string, data: TokenData): void {
   const prefix = FILENAME_PREFIX[data.provider ?? "anthropic"];
   const filename = `${prefix}-${sanitized}.json`;
   const filePath = path.join(authDir, filename);
-  fs.writeFileSync(filePath, JSON.stringify(tokenToStorage(data), null, 2), {
+  // Whole or not at all: where a refresh token works only once, a file cut
+  // short by a crash or a full disk is a lost login.
+  const tmpPath = `${filePath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(tokenToStorage(data), null, 2), {
     mode: 0o600,
   });
+  fs.renameSync(tmpPath, filePath);
 }
 
 export function loadAllTokens(

@@ -26,6 +26,13 @@ timeouts:
 stats:
   enabled: true
 
+# Names of your own that several providers can answer, with one model of each.
+# Requests for the name are balanced over all those providers' accounts
+# together. Any other model only ever goes to its own provider.
+# model-groups:
+#   auto: ["claude-sonnet-5-5", "gpt-6.2-sol"]
+#   auto-fast: ["claude-haiku-5-5", "gpt-6-luna"]
+
 # Guard /admin (stats, accounts, reload) with the api-keys list above.
 # Default true. Set false ONLY when something in front of auth2api already
 # authenticates the caller -- an SSO forward-auth proxy, mTLS, a tailnet --
@@ -58,9 +65,9 @@ cloaking:
   # `npm view @openai/codex version` shows the current released version.
   codex:
     # Full User-Agent string, takes precedence over the components below.
-    # user-agent: "codex_cli_rs/0.125.0 (macos; arm64)"
+    # user-agent: "codex_cli_rs/0.178.0 (macos; arm64)"
     originator: "codex_cli_rs"
-    cli-version: "0.125.0"
+    cli-version: "0.178.0"
     # Set only if the upstream begins requiring an OpenAI-Beta header.
     # openai-beta: "responses=experimental"
 

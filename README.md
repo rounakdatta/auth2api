@@ -157,16 +157,18 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 
 | Model ID                                             | Provider  | Description                                        |
 | ---------------------------------------------------- | --------- | -------------------------------------------------- |
+| `claude-opus-5-5`                                    | anthropic | Claude Opus 5.5                                    |
+| `claude-sonnet-5-5`                                  | anthropic | Claude Sonnet 5.5                                  |
+| `claude-haiku-5-5`                                   | anthropic | Claude Haiku 5.5                                   |
 | `claude-opus-4-7`                                    | anthropic | Claude Opus 4.7                                    |
 | `claude-opus-4-6`                                    | anthropic | Claude Opus 4.6                                    |
 | `claude-sonnet-4-6`                                  | anthropic | Claude Sonnet 4.6                                  |
 | `claude-haiku-4-5-20251001`                          | anthropic | Claude Haiku 4.5                                   |
 | `claude-haiku-4-5`                                   | anthropic | Alias for Claude Haiku 4.5                         |
-| `gpt-5.5`                                            | codex     | GPT-5.5 (reasoning model)                          |
-| `gpt-5.4`                                            | codex     | GPT-5.4                                            |
-| `gpt-5.4-mini`                                       | codex     | GPT-5.4 Mini                                       |
-| `gpt-5.3-codex`                                      | codex     | GPT-5.3 (Codex variant)                            |
-| `gpt-5.2`                                            | codex     | GPT-5.2                                            |
+| `gpt-6.3-astra` / `gpt-6.2-astra` / `gpt-6-astra`    | codex     | GPT-6 Astra                                        |
+| `gpt-6.2-sol` / `gpt-6.1-sol` / `gpt-6-sol`          | codex     | GPT-6 Sol                                          |
+| `gpt-6.1-terra`                                      | codex     | GPT-6.1 Terra                                      |
+| `gpt-6-luna` / `gpt-5.6-luna`                        | codex     | GPT-6 and GPT-5.6 Luna, the small ones             |
 | `cursor-claude-opus-4-7-medium`                      | cursor    | Claude Opus 4.7 routed through Cursor              |
 | `cursor-claude-sonnet-4-7-medium`                    | cursor    | Claude Sonnet 4.7 routed through Cursor            |
 | `cursor-default`                                     | cursor    | Cursor "Auto" model                                |
@@ -178,7 +180,24 @@ Short convenience aliases accepted by auth2api:
 - `sonnet` -> `claude-sonnet-4-6`
 - `haiku` -> `claude-haiku-4-5-20251001`
 
-Routing: requests are dispatched to the matching pool by model name. `claude-*` and the bare aliases (`opus`/`sonnet`/`haiku`) hit your Claude account; `gpt-5*`, `o\d` (`o3`, `o4-mini`, …), and `codex-*` hit your Codex account; `cursor-*` and `cr/*` hit your Cursor account. Other model families (`gpt-3.5-*`, `gpt-4*`, …) are not served by either backend and route to anthropic by default. If you haven't logged into the matching provider, the request returns `503 no_account_for_provider` with the exact `--login` command to fix it.
+Routing: requests are dispatched to the matching pool by model name. `claude-*` and the bare aliases (`opus`/`sonnet`/`haiku`) hit your Claude account; `gpt-5` and later, `o\d` (`o3`, `o4-mini`, …), and `codex-*` hit your Codex account; `cursor-*` and `cr/*` hit your Cursor account. Other model families (`gpt-3.5-*`, `gpt-4*`, …) are not served by either backend and route to anthropic by default. If you haven't logged into the matching provider, the request returns `503 no_account_for_provider` with the exact `--login` command to fix it.
+
+#### Model groups: one name, balanced over Claude and ChatGPT accounts
+
+A model normally stays with its vendor. A model group is a name of your own that several vendors can answer, with one model of each:
+
+```yaml
+model-groups:
+  auto: ["claude-sonnet-5-5", "gpt-6.2-sol"]
+  auto-fast: ["claude-haiku-5-5", "gpt-6-luna"]
+```
+
+Ask for `"model": "auto"` on `/v1/messages`, `/v1/chat/completions` or `/v1/responses` and the reply comes back in that endpoint's format, whoever wrote it. The accounts of all the vendors listed form one pool, under the rules in [Multi-account](#multi-account). A conversation may change vendor from one turn to the next.
+
+- What one vendor cannot express, turns down (a 4xx about the request) or cannot take at all just now (Anthropic's 529), another is asked at once. The client hears a refusal only when nobody is left to ask.
+- `temperature`, `top_p` and `top_k` are left out: the current models of both vendors sample one fixed way, and Claude's turn down a request that sets them.
+- `count_tokens` is answered by the vendor that can count.
+- Groups are listed first in `GET /v1/models`. The name may be that of a real model, whose clients then share the pool without changing.
 
 #### "Cursor exclusive" mode (zero-config Claude Code / OpenAI clients)
 
@@ -210,17 +229,16 @@ When **more than one provider has accounts**, the historical routing table above
 
 For Cursor all three OpenAI-compatible endpoints are wired natively: `req.path` selects the wire format the cursor provider emits (`openai-chat-completions`, `openai-responses`, or `anthropic-messages`). Non-streaming `/v1/chat/completions` aggregates the upstream stream into a single `chat.completion` JSON response.
 
-For Codex (ChatGPT-account backend) the same coverage is achieved through a dedicated Chat ↔ Responses ↔ Anthropic translator pair (`src/upstream/responses-translator.ts`): incoming Chat or Anthropic requests are translated to OpenAI Responses upstream, the streaming Responses SSE response is translated back to the original wire format, and non-streaming requests aggregate the SSE locally before responding. Tool calls, system prompts (lifted into `instructions`), `reasoning_effort`/`thinking`, multi-turn conversations and `response_format` `json_schema` are all supported. Codex-specific incompatibilities (`max_output_tokens`, `parallel_tool_calls`) are stripped automatically in the codex handler — you don't have to think about them.
+For Codex (ChatGPT-account backend) the same coverage is achieved through a dedicated Chat ↔ Responses ↔ Anthropic translator pair (`src/upstream/responses-translator.ts`): incoming Chat or Anthropic requests are translated to OpenAI Responses upstream, the streaming Responses SSE response is translated back to the original wire format, and non-streaming requests aggregate the SSE locally before responding. Tool calls, system prompts (lifted into `instructions`), `reasoning_effort`/`thinking`, images, PDFs, web search, multi-turn conversations and `response_format` `json_schema` are all supported. What the Responses API has no way to say (stop sequences, citations, Anthropic's own tools other than web search) is a 400 that says so. A JSON schema or a tool marked `strict` is held to strictly where OpenAI's strict mode takes it as written (every object closed, all its properties required); any other is followed as the model reads it.
 
-#### Codex `/v1/responses` body requirements
+#### What the ChatGPT backend wants
 
-The ChatGPT codex backend rejects requests that don't include `stream: true`, `store: false`, and `instructions`, and 400s on a couple of public Responses fields (`max_output_tokens`, `parallel_tool_calls`). auth2api applies the same sanitize-and-force-stream pattern to all three codex endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`):
+The backend is the Codex CLI's, not the public API, and differs from it. auth2api covers the difference on all three endpoints:
 
-- `store: false` and `instructions: ""` are auto-filled when the client omits them.
-- `max_output_tokens` and `parallel_tool_calls` are stripped — the backend caps tokens by your ChatGPT plan instead.
-- The upstream call is **always** made with `stream: true` regardless of the client's `stream` value. If the client asked for `stream: false`, auth2api drains the upstream SSE locally and returns a single JSON body in the requested wire format (Responses, Chat Completions, or Anthropic Messages) — including stitching `response.output_item.done` items into `output` because codex's `response.completed.response.output` is always `[]`.
-
-Off-the-shelf OpenAI Responses / Chat / Claude Code clients all just work without knowing about codex's quirks.
+- It only streams, and keeps nothing: `stream: true` is always sent, `store: false` and `instructions` are filled in when absent. A client that asked for `stream: false` gets one JSON body.
+- It refuses `temperature`, `top_p`, `user`, `metadata`, `safety_identifier`, `prompt_cache_retention`, `truncation` and the service tiers `auto` and `flex`. These are left out, since they do not change the answer. `previous_response_id` would, so its refusal reaches the client: send the whole input each time.
+- It answers 200 before it knows whether it can: too busy or a limit hit are told inside the stream. While the reply has not begun, these become the HTTP error they amount to, and another account is tried.
+- It serves a model only to a Codex new enough for it ("requires a newer version of Codex"). Keep `cloaking.codex.cli-version` at a current release (`npm view @openai/codex version`).
 
 #### Cursor `/v1/responses` limitations
 
@@ -276,10 +294,11 @@ Claude Code uses the native `/v1/messages` endpoint which auth2api passes throug
 
 ## Multi-account
 
-auth2api supports multiple Claude OAuth accounts. Each account is stored as a separate token file in the auth directory.
+auth2api supports several accounts per provider. Each account is stored as a separate token file in the auth directory.
 
 - Run `--login` once per account to add tokens
-- Requests are routed using sticky selection — the same account is reused until it hits a cooldown
+- An account serves for a stretch of 20 to 60 minutes, so prompt caches stay warm. Then the choice is made again, from the allowance Anthropic and ChatGPT report with every response: the account whose week refills soonest goes first, as whatever is left of it would be lost, and paid extra usage comes last
+- An account that has spent a limit sits out until the refill time its provider names
 - On rate limit or failure, auth2api automatically fails over to the next available account
 - Per-account token usage (input, output, cache) is tracked and logged periodically
 - Use `/admin/accounts` to inspect all account states

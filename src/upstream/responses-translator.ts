@@ -14,138 +14,67 @@
  * intentionally not translated — they have no Chat or Messages analog.
  */
 import { v4 as uuidv4 } from "uuid";
-import { readSseEvents } from "./streaming";
+import { extractUsage } from "../accounts/manager";
+import { UnsupportedRequest } from "./unsupported";
 
 function compactUuid(): string {
   return uuidv4().replace(/-/g, "");
 }
 
-/**
- * Drained pieces of a codex Responses-format SSE stream.
- *
- * `completedResponse` is the entire `data.response` object from the
- * `response.completed` event when present. NOTE: codex's
- * ChatGPT-account backend differs from the public OpenAI Responses API
- * in one crucial way — `response.completed.response.output` is
- * **always an empty array**. The actual output items (message,
- * reasoning, function_call) are emitted as separate
- * `response.output_item.done` events during the stream. So
- * `outputItems` collects those payloads and the `/v1/responses`
- * non-stream path stitches them back into `completedResponse.output`.
- *
- * `textOut`/`reasoningOut`/`toolCalls` are kept for the chat
- * completions / messages translation paths, which build their own
- * faux Responses payload from the deltas (they don't need the full
- * output items, just the aggregated text/reasoning/tool args).
- */
-export interface DrainedCodexResponses {
-  textOut: string;
-  reasoningOut: string;
-  toolCalls: Map<string, { id: string; name: string; args: string }>;
-  outputItems: any[];
-  completedResponse: any | null;
-  upstreamError: string | null;
-  status: string;
-  usage: any | null;
+/** What went wrong, from a `response.failed` or a bare `error` event. */
+export function streamError(data: any): {
+  code?: string;
+  type?: string;
+  message: string;
+} {
+  const { code, message } = data ?? {};
+  const error = data?.response?.error ?? data?.error ?? { code, message };
+  return typeof error === "string"
+    ? { message: error }
+    : { ...error, message: error.message || "Upstream error" };
 }
 
 /**
- * Walk a codex Responses-format SSE stream and collect everything the
- * non-streaming aggregation paths need. Centralised here so the
- * `readSseEvents` flush invariants (decoder flush, leftover line
- * consumption) are applied uniformly to chat completions, messages and
- * the responses passthrough — previously each handler had its own
- * hand-rolled drain loop and they could each silently drop a final
- * un-terminated `data:` line containing `response.completed`.
+ * A Responses `usage` in Anthropic's terms, whose input_tokens leaves out what
+ * came from the cache; OpenAI's includes it.
  */
-export async function drainCodexResponsesSse(
-  upstream: Response,
-): Promise<DrainedCodexResponses> {
-  const toolCalls = new Map<string, { id: string; name: string; args: string }>();
-  // codex `function_call_arguments.delta` events reference the parent
-  // item by `item_id` (the internal `fc_…` id), not by `call_id` (the
-  // public `call_…` id we key `toolCalls` by). Track the mapping
-  // separately so subsequent argument deltas can find their slot
-  // without polluting `toolCalls.values()` with duplicates.
-  const itemIdToCallId = new Map<string, string>();
-  const outputItems: any[] = [];
-  let textOut = "";
-  let reasoningOut = "";
-  let completedResponse: any = null;
-  let upstreamError: string | null = null;
-  let status = "completed";
-  let usage: any = null;
-
-  for await (const { event, data } of readSseEvents(upstream)) {
-    if (!data) continue;
-    switch (event) {
-      case "response.output_text.delta":
-        if (typeof data.delta === "string") textOut += data.delta;
-        break;
-      case "response.reasoning_summary_text.delta":
-        if (typeof data.delta === "string") reasoningOut += data.delta;
-        break;
-      case "response.output_item.added": {
-        const item = data.item;
-        if (item?.type === "function_call" && item.call_id) {
-          // The toolCalls map is keyed by the public `call_id` so
-          // `Array.from(toolCalls.values())` yields each tool call
-          // exactly once. Codex's `function_call_arguments.delta`
-          // events reference the item by `item_id` (= `item.id`,
-          // an internal `fc_…`) rather than `call_id`, so we keep
-          // a separate `itemIdToCallId` map for those lookups —
-          // dual-keying the value map would emit duplicates.
-          const tc = { id: item.call_id, name: item.name, args: "" };
-          toolCalls.set(item.call_id, tc);
-          if (item.id && item.id !== item.call_id) {
-            itemIdToCallId.set(item.id, item.call_id);
-          }
-        }
-        break;
-      }
-      case "response.output_item.done": {
-        // The complete output item — codex emits one of these for
-        // every message/reasoning/function_call once it finishes
-        // streaming. We keep them in arrival order so the
-        // `/v1/responses` non-stream path can populate the
-        // `output` array on the final response (which codex itself
-        // leaves empty in `response.completed`).
-        if (data.item) outputItems.push(data.item);
-        break;
-      }
-      case "response.function_call_arguments.delta": {
-        const ref = data.item_id || data.call_id;
-        const callId =
-          ref && toolCalls.has(ref)
-            ? ref
-            : ref
-              ? itemIdToCallId.get(ref)
-              : undefined;
-        const tc = callId ? toolCalls.get(callId) : null;
-        if (tc && typeof data.delta === "string") tc.args += data.delta;
-        break;
-      }
-      case "response.completed":
-        completedResponse = data.response || null;
-        usage = data.response?.usage ?? usage;
-        status = data.response?.status || status;
-        break;
-      case "response.failed":
-        upstreamError = data.response?.error?.message || "Upstream error";
-        break;
-    }
-  }
-
+function anthropicUsage(usage: any) {
+  const u = extractUsage({ usage });
   return {
-    textOut,
-    reasoningOut,
-    toolCalls,
-    outputItems,
-    completedResponse,
-    upstreamError,
-    status,
-    usage,
+    input_tokens: u.inputTokens - u.cacheReadInputTokens,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: u.cacheReadInputTokens,
+    output_tokens: u.outputTokens,
   };
+}
+
+function chatUsage(usage: any) {
+  const u = extractUsage({ usage });
+  return {
+    prompt_tokens: u.inputTokens,
+    completion_tokens: u.outputTokens,
+    total_tokens: u.inputTokens + u.outputTokens,
+    prompt_tokens_details: { cached_tokens: u.cacheReadInputTokens },
+    completion_tokens_details: { reasoning_tokens: u.reasoningOutputTokens },
+  };
+}
+
+// The least max_output_tokens the Responses API takes.
+const MIN_OUTPUT_TOKENS = 16;
+/** Room for reasoning that a client did not ask for, so did not allow for. */
+export const UNASKED_REASONING_TOKENS = 16384;
+
+/**
+ * A Chat or Messages client's token limit, as max_output_tokens. These models
+ * reason unasked, and that counts too: without room for it, a small limit
+ * would come back as no answer at all. A client that set the effort itself,
+ * be it to none, has the same reckoning in its own API: its limit stands.
+ */
+function outputLimit(limit: number, effort: string | undefined): number {
+  return Math.max(
+    MIN_OUTPUT_TOKENS,
+    effort ? limit : limit + UNASKED_REASONING_TOKENS,
+  );
 }
 
 function effortFromBudget(budgetTokens: number): "low" | "medium" | "high" {
@@ -171,7 +100,52 @@ function extractText(content: unknown): string {
 // 1. OpenAI Chat Completions request → OpenAI Responses request
 // ─────────────────────────────────────────────────────────────────────
 
+function chatParts(parts: any[], role: string): any[] {
+  const textType = role === "assistant" ? "output_text" : "input_text";
+  return parts.flatMap((part: any) => {
+    if (typeof part === "string") return [{ type: textType, text: part }];
+    switch (part?.type) {
+      case "text":
+        return [{ type: textType, text: part.text }];
+      case "image_url": {
+        const { url, detail } = part.image_url ?? {};
+        if (!url) return [];
+        return [
+          { type: "input_image", image_url: url, ...(detail && { detail }) },
+        ];
+      }
+      case "file": {
+        const { filename, file_data } = part.file ?? {};
+        if (!file_data) {
+          throw new UnsupportedRequest(
+            "a file must come as file_data: this gateway stores no files",
+          );
+        }
+        return [{ type: "input_file", filename, file_data }];
+      }
+      case "refusal":
+        return [{ type: textType, text: part.refusal }];
+      case "input_text":
+      case "output_text":
+      case "input_image":
+      case "input_file":
+        return [part];
+      default:
+        throw new UnsupportedRequest(`cannot pass on a ${part?.type} part`);
+    }
+  });
+}
+
+/** No field of the Responses API stops a reply at a given text. */
+function refuseStops(stops: string | string[] | null | undefined): void {
+  if (!stops?.length) return;
+  throw new UnsupportedRequest(
+    "gpt models take no stop sequences: ask a claude model for them",
+  );
+}
+
 export function chatToResponsesRequest(body: any): any {
+  refuseStops(body.stop);
   const out: any = {
     model: body.model,
     stream: !!body.stream,
@@ -180,7 +154,9 @@ export function chatToResponsesRequest(body: any): any {
   if (body.temperature !== undefined) out.temperature = body.temperature;
   if (body.top_p !== undefined) out.top_p = body.top_p;
   const maxTokens = body.max_completion_tokens ?? body.max_tokens;
-  if (maxTokens !== undefined) out.max_output_tokens = maxTokens;
+  if (maxTokens) {
+    out.max_output_tokens = outputLimit(maxTokens, body.reasoning_effort);
+  }
   if (body.user) out.user = body.user;
 
   if (body.reasoning_effort) {
@@ -197,7 +173,9 @@ export function chatToResponsesRequest(body: any): any {
           type: "json_schema",
           name: fmt.json_schema.name,
           schema: fmt.json_schema.schema,
-          strict: fmt.json_schema.strict,
+          // Off unless asked for in Chat; on by default in Responses, where
+          // it refuses any schema not written for it.
+          strict: fmt.json_schema.strict ?? false,
         },
       };
     }
@@ -213,9 +191,19 @@ export function chatToResponsesRequest(body: any): any {
         name: t.function.name,
         description: t.function.description,
         parameters: t.function.parameters,
+        // As for json_schema: by default Responses would make every optional
+        // argument required, and the model would fill it with a guess.
+        strict: t.function.strict ?? false,
       }));
   }
-  if (body.tool_choice) out.tool_choice = body.tool_choice;
+  if (body.tool_choice?.function?.name) {
+    out.tool_choice = {
+      type: "function",
+      name: body.tool_choice.function.name,
+    };
+  } else if (body.tool_choice) {
+    out.tool_choice = body.tool_choice;
+  }
   if (body.parallel_tool_calls === false) out.parallel_tool_calls = false;
 
   // messages → input + (optionally) instructions.
@@ -237,15 +225,18 @@ export function chatToResponsesRequest(body: any): any {
       inputItems.push({
         type: "function_call_output",
         call_id: msg.tool_call_id,
-        output:
-          typeof msg.content === "string"
-            ? msg.content
-            : JSON.stringify(msg.content),
+        output: Array.isArray(msg.content)
+          ? chatParts(msg.content, "user")
+          : String(msg.content ?? ""),
       });
       continue;
     }
 
-    if (role === "assistant" && Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+    if (
+      role === "assistant" &&
+      Array.isArray(msg.tool_calls) &&
+      msg.tool_calls.length
+    ) {
       const text = extractText(msg.content);
       if (text) {
         inputItems.push({
@@ -265,27 +256,11 @@ export function chatToResponsesRequest(body: any): any {
     }
 
     // Plain user / assistant / function (legacy) message.
-    if (typeof msg.content === "string") {
-      inputItems.push({ role, content: msg.content });
-    } else if (Array.isArray(msg.content)) {
-      const parts = msg.content
-        .map((part: any) => {
-          if (typeof part === "string") return { type: "input_text", text: part };
-          if (part?.type === "text") {
-            return {
-              type: role === "assistant" ? "output_text" : "input_text",
-              text: part.text,
-            };
-          }
-          if (part?.type === "image_url" && part.image_url?.url) {
-            return { type: "input_image", image_url: part.image_url.url };
-          }
-          if (part?.type === "input_text" || part?.type === "output_text") {
-            return part;
-          }
-          return null;
-        })
-        .filter(Boolean);
+    const content = msg.content ?? msg.refusal;
+    if (typeof content === "string") {
+      inputItems.push({ role, content });
+    } else if (Array.isArray(content)) {
+      const parts = chatParts(content, role);
       if (parts.length) inputItems.push({ role, content: parts });
     }
   }
@@ -301,13 +276,162 @@ export function chatToResponsesRequest(body: any): any {
 // 2. Anthropic Messages request → OpenAI Responses request
 // ─────────────────────────────────────────────────────────────────────
 
+/** The effort a Messages request asks for, if it says; else the model's own. */
+function anthropicEffort(body: any): string | undefined {
+  if (body.thinking?.type === "disabled") return "none";
+  if (body.output_config?.effort) return body.output_config.effort;
+  if (body.thinking?.type === "enabled") {
+    return effortFromBudget(body.thinking.budget_tokens || 12000);
+  }
+  return undefined;
+}
+
+/**
+ * Whether OpenAI's strict mode may take a schema. It guarantees the form of
+ * the answer, as Anthropic does, but refuses much that Anthropic allows: a
+ * property that may be left out above all. The rest is for it to say (see
+ * loosened).
+ */
+function fitsStrict(schema: any): boolean {
+  if (!schema || typeof schema !== "object") return true;
+  if (schema.properties || [schema.type].flat().includes("object")) {
+    const required = [schema.required].flat();
+    const all = Object.keys(schema.properties ?? {});
+    if (schema.additionalProperties !== false) return false;
+    if (!all.every((name) => required.includes(name))) return false;
+  }
+  return Object.values(schema).every(fitsStrict);
+}
+
+/**
+ * A translated request whose schemas are followed rather than enforced, for
+ * when OpenAI refuses one as not written for its strict mode. Null when
+ * nothing in it was enforced.
+ */
+export function loosened(body: any): any {
+  let enforced = false;
+  const loose = (part: any) => {
+    if (!part?.strict) return part;
+    enforced = true;
+    return { ...part, strict: false };
+  };
+  const text = body.text && { ...body.text, format: loose(body.text.format) };
+  const tools = body.tools?.map(loose);
+  return enforced ? { ...body, text, tools } : null;
+}
+
+function anthropicTool(tool: any): any {
+  if (/^web_search_/.test(tool.type ?? "")) {
+    const { allowed_domains, user_location } = tool;
+    return {
+      type: "web_search",
+      ...(allowed_domains && { filters: { allowed_domains } }),
+      ...(user_location && { user_location }),
+    };
+  }
+  // Anthropic's other ready-made tools (bash_…, text_editor_…, web_fetch_…)
+  // come as a name whose meaning only Claude knows.
+  if (tool.type && tool.type !== "custom") {
+    throw new UnsupportedRequest(
+      `the ${tool.type} tool is Anthropic's own: ask a claude model for it`,
+    );
+  }
+  return {
+    type: "function",
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.input_schema || { type: "object", properties: {} },
+    // Responses would otherwise make every optional argument required, and
+    // the model would fill it with a guess.
+    strict: !!tool.strict && fitsStrict(tool.input_schema),
+  };
+}
+
+// The reasoning of whoever answered before, and what their vendor's own tools
+// did on its side. The answer that came of them is there as well.
+const LEFT_OUT =
+  /^((redacted_)?thinking|(server|mcp)_tool_use|\w+_tool_result)$/;
+
+/** One block of a message, as the parts of content that say the same. */
+function anthropicPart(block: any, role: string): any[] {
+  const source = block?.source ?? {};
+  const inputText = (...lines: (string | undefined)[]) => {
+    const text = lines.filter(Boolean).join("\n");
+    return text ? [{ type: "input_text", text }] : [];
+  };
+  if (block?.citations?.enabled) {
+    throw new UnsupportedRequest(
+      "gpt models cite no documents: ask a claude model for citations",
+    );
+  }
+  switch (block?.type) {
+    case "text":
+      return [
+        {
+          type: role === "assistant" ? "output_text" : "input_text",
+          text: block.text || "",
+        },
+      ];
+    case "image": {
+      const url = source.url ?? dataUrl(source, "image/png");
+      if (url) return [{ type: "input_image", image_url: url }];
+      break;
+    }
+    case "document": {
+      const { title, context } = block;
+      if (source.type === "text") {
+        return inputText(title, context, source.data);
+      }
+      if (source.type === "url") {
+        const file = { type: "input_file", file_url: source.url };
+        return [...inputText(title, context), file];
+      }
+      const file_data = dataUrl(source, "application/pdf");
+      if (file_data) {
+        const filename = title || "document.pdf";
+        const file = { type: "input_file", filename, file_data };
+        return [...inputText(context), file];
+      }
+      break;
+    }
+    case "search_result": {
+      const found = (block.content ?? []).map((c: any) => c.text);
+      return inputText(block.title, block.source, ...found);
+    }
+    default:
+      if (LEFT_OUT.test(block?.type)) return [];
+  }
+  const from = source.type ? ` of source type ${source.type}` : "";
+  throw new UnsupportedRequest(`cannot pass on a ${block?.type} block${from}`);
+}
+
+/** What a tool returned. OpenAI has no field to say that it failed. */
+function toolOutput({ content, is_error }: any): string | any[] {
+  const failed = is_error ? "Error: " : "";
+  if (!Array.isArray(content)) return failed + String(content ?? "");
+  const parts = content.flatMap((b: any) => anthropicPart(b, "user"));
+  return failed ? [{ type: "input_text", text: failed }, ...parts] : parts;
+}
+
+function dataUrl(source: any, mediaType: string): string | undefined {
+  if (!source.data) return undefined;
+  return source.data.startsWith("data:")
+    ? source.data
+    : `data:${source.media_type || mediaType};base64,${source.data}`;
+}
+
 export function anthropicToResponsesRequest(body: any): any {
+  refuseStops(body.stop_sequences);
   const out: any = {
     model: body.model,
     stream: !!body.stream,
   };
 
-  if (body.max_tokens !== undefined) out.max_output_tokens = body.max_tokens;
+  const effort = anthropicEffort(body);
+  if (effort) out.reasoning = { effort };
+  if (body.max_tokens) {
+    out.max_output_tokens = outputLimit(body.max_tokens, effort);
+  }
   if (body.temperature !== undefined) out.temperature = body.temperature;
   if (body.top_p !== undefined) out.top_p = body.top_p;
   if (body.metadata?.user_id) out.user = body.metadata.user_id;
@@ -323,34 +447,31 @@ export function anthropicToResponsesRequest(body: any): any {
     }
   }
 
-  // thinking → reasoning.effort
-  if (body.thinking?.type === "enabled") {
-    const budget = body.thinking.budget_tokens || 12000;
-    out.reasoning = { effort: effortFromBudget(budget) };
+  const format = body.output_config?.format ?? body.output_format;
+  if (format?.type === "json_schema") {
+    out.text = {
+      format: {
+        type: "json_schema",
+        name: format.name || "output",
+        schema: format.schema,
+        strict: fitsStrict(format.schema),
+      },
+    };
   }
 
-  // tools (Anthropic) → tools (Responses)
-  if (Array.isArray(body.tools)) {
-    out.tools = body.tools.map((t: any) => ({
-      type: "function",
-      name: t.name,
-      description: t.description,
-      parameters: t.input_schema || { type: "object", properties: {} },
-    }));
-  }
-  if (body.tool_choice) {
-    if (body.tool_choice.type === "auto") out.tool_choice = "auto";
-    else if (body.tool_choice.type === "any") out.tool_choice = "required";
-    else if (body.tool_choice.type === "tool" && body.tool_choice.name) {
-      out.tool_choice = {
-        type: "function",
-        function: { name: body.tool_choice.name },
-      };
-    }
+  if (Array.isArray(body.tools)) out.tools = body.tools.map(anthropicTool);
+  const choice = body.tool_choice;
+  if (choice) {
+    if (choice.type === "any") out.tool_choice = "required";
+    else if (choice.type === "tool") {
+      out.tool_choice = { type: "function", name: choice.name };
+    } else out.tool_choice = choice.type; // auto, none
+    if (choice.disable_parallel_tool_use) out.parallel_tool_calls = false;
   }
 
   // messages[] → input[]
-  // Anthropic messages can carry text / image / tool_use / tool_result blocks.
+  // Anthropic messages can carry text / image / document / tool_use /
+  // tool_result blocks; the last two are items of their own here.
   const inputItems: any[] = [];
   for (const msg of body.messages || []) {
     const role = msg.role;
@@ -360,28 +481,15 @@ export function anthropicToResponsesRequest(body: any): any {
     }
     if (!Array.isArray(msg.content)) continue;
 
-    const textParts: any[] = [];
+    let parts: any[] = [];
+    // Flush any preceding text before a tool item, to keep the order.
+    const flush = () => {
+      if (parts.length) inputItems.push({ role, content: parts });
+      parts = [];
+    };
     for (const block of msg.content) {
-      if (block?.type === "text") {
-        textParts.push({
-          type: role === "assistant" ? "output_text" : "input_text",
-          text: block.text || "",
-        });
-      } else if (block?.type === "image" && block.source?.data) {
-        const mime = block.source.media_type || "image/png";
-        const data = block.source.data;
-        textParts.push({
-          type: "input_image",
-          image_url: data.startsWith("data:")
-            ? data
-            : `data:${mime};base64,${data}`,
-        });
-      } else if (block?.type === "tool_use") {
-        // Flush any preceding text first to keep ordering.
-        if (textParts.length) {
-          inputItems.push({ role, content: [...textParts] });
-          textParts.length = 0;
-        }
+      if (block?.type === "tool_use") {
+        flush();
         inputItems.push({
           type: "function_call",
           call_id: block.id,
@@ -389,29 +497,17 @@ export function anthropicToResponsesRequest(body: any): any {
           arguments: JSON.stringify(block.input || {}),
         });
       } else if (block?.type === "tool_result") {
-        if (textParts.length) {
-          inputItems.push({ role, content: [...textParts] });
-          textParts.length = 0;
-        }
-        const content = block.content;
-        const out =
-          typeof content === "string"
-            ? content
-            : Array.isArray(content)
-              ? content
-                  .map((c: any) =>
-                    c?.type === "text" ? c.text : JSON.stringify(c),
-                  )
-                  .join("")
-              : JSON.stringify(content || "");
+        flush();
         inputItems.push({
           type: "function_call_output",
           call_id: block.tool_use_id,
-          output: out,
+          output: toolOutput(block),
         });
+      } else {
+        parts.push(...anthropicPart(block, role));
       }
     }
-    if (textParts.length) inputItems.push({ role, content: textParts });
+    flush();
   }
   out.input = inputItems;
   return out;
@@ -421,15 +517,26 @@ export function anthropicToResponsesRequest(body: any): any {
 // 3. Responses non-streaming response → OpenAI Chat Completions
 // ─────────────────────────────────────────────────────────────────────
 
+/** Why a reply with status "incomplete" was cut short, in each API's words. */
+const isFiltered = (resp: any) =>
+  resp?.incomplete_details?.reason === "content_filter";
+const chatCutReason = (resp: any) =>
+  isFiltered(resp) ? "content_filter" : "length";
+const anthropicCutReason = (resp: any) =>
+  isFiltered(resp) ? "refusal" : "max_tokens";
+
 export function responsesToChatCompletion(resp: any, model: string): any {
   let textOut = "";
+  let refusal = "";
   let reasoningOut = "";
   const toolCalls: any[] = [];
 
   for (const item of resp?.output || []) {
     if (item.type === "message" && Array.isArray(item.content)) {
+      if (textOut) textOut += "\n\n"; // a second message: see responsesSSEToChat
       for (const c of item.content) {
         if (c?.type === "output_text" && c.text) textOut += c.text;
+        if (c?.type === "refusal" && c.refusal) refusal += c.refusal;
       }
     } else if (item.type === "reasoning" && Array.isArray(item.summary)) {
       for (const s of item.summary) {
@@ -449,14 +556,15 @@ export function responsesToChatCompletion(resp: any, model: string): any {
 
   const message: any = {
     role: "assistant",
-    content: textOut || (toolCalls.length ? null : ""),
+    content: textOut || (toolCalls.length || refusal ? null : ""),
   };
+  if (refusal) message.refusal = refusal;
   if (reasoningOut) message.reasoning_content = reasoningOut;
   if (toolCalls.length) message.tool_calls = toolCalls;
 
   let finishReason: string = "stop";
-  if (toolCalls.length) finishReason = "tool_calls";
-  else if (resp?.status === "incomplete") finishReason = "length";
+  if (resp?.status === "incomplete") finishReason = chatCutReason(resp);
+  else if (toolCalls.length) finishReason = "tool_calls";
 
   return {
     id: `chatcmpl-${compactUuid().slice(0, 24)}`,
@@ -472,12 +580,7 @@ export function responsesToChatCompletion(resp: any, model: string): any {
         logprobs: null,
       },
     ],
-    usage: {
-      prompt_tokens: resp?.usage?.input_tokens || 0,
-      completion_tokens: resp?.usage?.output_tokens || 0,
-      total_tokens:
-        (resp?.usage?.input_tokens || 0) + (resp?.usage?.output_tokens || 0),
-    },
+    usage: chatUsage(resp?.usage),
   };
 }
 
@@ -487,6 +590,7 @@ export function responsesToChatCompletion(resp: any, model: string): any {
 
 export function responsesToAnthropicMessage(resp: any, model: string): any {
   const content: any[] = [];
+  let refused = false;
 
   for (const item of resp?.output || []) {
     if (item.type === "reasoning" && Array.isArray(item.summary)) {
@@ -495,10 +599,12 @@ export function responsesToAnthropicMessage(resp: any, model: string): any {
         .join("");
       if (t) content.push({ type: "thinking", thinking: t });
     } else if (item.type === "message" && Array.isArray(item.content)) {
+      // A refusal is a text like any other here; the stop reason tells it.
       const t = item.content
-        .map((c: any) => (c?.type === "output_text" ? c.text : ""))
+        .map((c: any) => c?.text ?? c?.refusal ?? "")
         .join("");
       if (t) content.push({ type: "text", text: t });
+      refused ||= item.content.some((c: any) => c?.type === "refusal");
     } else if (item.type === "function_call") {
       let input: any = {};
       try {
@@ -516,8 +622,9 @@ export function responsesToAnthropicMessage(resp: any, model: string): any {
   }
 
   let stopReason = "end_turn";
-  if (resp?.status === "incomplete") stopReason = "max_tokens";
+  if (resp?.status === "incomplete") stopReason = anthropicCutReason(resp);
   else if (content.some((b) => b.type === "tool_use")) stopReason = "tool_use";
+  else if (refused) stopReason = "refusal";
 
   return {
     id: `msg_${compactUuid()}`,
@@ -527,14 +634,7 @@ export function responsesToAnthropicMessage(resp: any, model: string): any {
     content,
     stop_reason: stopReason,
     stop_sequence: null,
-    usage: {
-      input_tokens: resp?.usage?.input_tokens || 0,
-      output_tokens: resp?.usage?.output_tokens || 0,
-      cache_creation_input_tokens:
-        resp?.usage?.input_tokens_details?.cached_tokens || 0,
-      cache_read_input_tokens:
-        resp?.usage?.input_tokens_details?.cached_tokens || 0,
-    },
+    usage: anthropicUsage(resp?.usage),
   };
 }
 
@@ -557,9 +657,14 @@ export interface ResponsesToChatState {
   itemIdToCallId: Map<string, string>;
   nextToolIndex: number;
   finishReason: string;
+  includeUsage: boolean;
+  textSent: boolean;
 }
 
-export function makeResponsesToChatState(model: string): ResponsesToChatState {
+export function makeResponsesToChatState(
+  model: string,
+  includeUsage = true,
+): ResponsesToChatState {
   return {
     id: `chatcmpl-${compactUuid().slice(0, 24)}`,
     created: Math.floor(Date.now() / 1000),
@@ -570,7 +675,21 @@ export function makeResponsesToChatState(model: string): ResponsesToChatState {
     itemIdToCallId: new Map(),
     nextToolIndex: 0,
     finishReason: "stop",
+    includeUsage,
+    textSent: false,
   };
+}
+
+function chatEvent(state: ResponsesToChatState, fields: object): string {
+  const payload = {
+    id: state.id,
+    object: "chat.completion.chunk",
+    created: state.created,
+    model: state.model,
+    system_fingerprint: state.fingerprint,
+    ...fields,
+  };
+  return `data: ${JSON.stringify(payload)}\n\n`;
 }
 
 function buildChatChunk(
@@ -578,17 +697,9 @@ function buildChatChunk(
   delta: Record<string, unknown>,
   finishReason: string | null = null,
 ): string {
-  const payload = {
-    id: state.id,
-    object: "chat.completion.chunk",
-    created: state.created,
-    model: state.model,
-    system_fingerprint: state.fingerprint,
-    choices: [
-      { index: 0, delta, finish_reason: finishReason, logprobs: null },
-    ],
-  };
-  return `data: ${JSON.stringify(payload)}\n\n`;
+  return chatEvent(state, {
+    choices: [{ index: 0, delta, finish_reason: finishReason, logprobs: null }],
+  });
 }
 
 function ensureRolePrimer(state: ResponsesToChatState): string[] {
@@ -605,9 +716,19 @@ export function responsesSSEToChat(
   switch (event) {
     case "response.output_text.delta":
       if (typeof data?.delta === "string" && data.delta) {
+        state.textSent = true;
         return [
           ...ensureRolePrimer(state),
           buildChatChunk(state, { content: data.delta }),
+        ];
+      }
+      return [];
+
+    case "response.refusal.delta":
+      if (typeof data?.delta === "string" && data.delta) {
+        return [
+          ...ensureRolePrimer(state),
+          buildChatChunk(state, { refusal: data.delta }),
         ];
       }
       return [];
@@ -623,6 +744,11 @@ export function responsesSSEToChat(
 
     case "response.output_item.added": {
       const item = data?.item;
+      // A reply can be several messages ("I'll look it up.", then the
+      // answer); a chat message is one text, so a blank line parts them.
+      if (item?.type === "message" && state.textSent) {
+        return [buildChatChunk(state, { content: "\n\n" })];
+      }
       if (item?.type === "function_call" && item.call_id) {
         if (!state.toolCallIndices.has(item.call_id)) {
           const idx = state.nextToolIndex++;
@@ -678,23 +804,32 @@ export function responsesSSEToChat(
       ];
     }
 
-    case "response.completed": {
-      const status = data?.response?.status;
-      if (status === "incomplete" && state.finishReason === "stop") {
-        state.finishReason = "length";
+    case "response.completed":
+    case "response.incomplete": {
+      const response = data?.response;
+      if (response?.status === "incomplete") {
+        state.finishReason = chatCutReason(response);
       }
       return [
         ...ensureRolePrimer(state),
         buildChatChunk(state, {}, state.finishReason),
+        ...(state.includeUsage
+          ? [
+              chatEvent(state, {
+                choices: [],
+                usage: chatUsage(response?.usage),
+              }),
+            ]
+          : []),
         "data: [DONE]\n\n",
       ];
     }
 
-    case "response.failed": {
-      const msg = data?.response?.error?.message || "Upstream error";
+    case "response.failed":
+    case "error": {
       return [
         `data: ${JSON.stringify({
-          error: { message: msg, type: "upstream_error" },
+          error: { message: streamError(data).message, type: "upstream_error" },
         })}\n\n`,
         "data: [DONE]\n\n",
       ];
@@ -712,9 +847,6 @@ export function responsesSSEToChat(
 export interface ResponsesToAnthropicState {
   messageId: string;
   model: string;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
   // Block tracking — Anthropic requires sequential indices and explicit
   // start/stop bracketing per block.
   thinkingOpen: boolean;
@@ -739,9 +871,6 @@ export function makeResponsesToAnthropicState(
   return {
     messageId: `msg_${compactUuid()}`,
     model,
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
     thinkingOpen: false,
     thinkingIndex: -1,
     textOpen: false,
@@ -756,6 +885,10 @@ export function makeResponsesToAnthropicState(
 
 function sseEvent(event: string, payload: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+}
+
+function blockStop(index: number): string {
+  return sseEvent("content_block_stop", { type: "content_block_stop", index });
 }
 
 function ensureMessageStart(state: ResponsesToAnthropicState): string[] {
@@ -781,30 +914,15 @@ function ensureMessageStart(state: ResponsesToAnthropicState): string[] {
 function closeOpenBlocks(state: ResponsesToAnthropicState): string[] {
   const out: string[] = [];
   if (state.thinkingOpen) {
-    out.push(
-      sseEvent("content_block_stop", {
-        type: "content_block_stop",
-        index: state.thinkingIndex,
-      }),
-    );
+    out.push(blockStop(state.thinkingIndex));
     state.thinkingOpen = false;
   }
   if (state.textOpen) {
-    out.push(
-      sseEvent("content_block_stop", {
-        type: "content_block_stop",
-        index: state.textIndex,
-      }),
-    );
+    out.push(blockStop(state.textIndex));
     state.textOpen = false;
   }
   for (const tool of state.toolBlocks.values()) {
-    out.push(
-      sseEvent("content_block_stop", {
-        type: "content_block_stop",
-        index: tool.index,
-      }),
-    );
+    out.push(blockStop(tool.index));
   }
   state.toolBlocks.clear();
   return out;
@@ -848,17 +966,19 @@ export function responsesSSEToAnthropic(
       return out;
     }
 
+    case "response.refusal.delta":
     case "response.output_text.delta": {
       const delta = data?.delta;
       if (typeof delta !== "string" || !delta) return [];
+      if (
+        event === "response.refusal.delta" &&
+        state.stopReason === "end_turn"
+      ) {
+        state.stopReason = "refusal";
+      }
       const out = ensureMessageStart(state);
       if (state.thinkingOpen) {
-        out.push(
-          sseEvent("content_block_stop", {
-            type: "content_block_stop",
-            index: state.thinkingIndex,
-          }),
-        );
+        out.push(blockStop(state.thinkingIndex));
         state.thinkingOpen = false;
       }
       if (!state.textOpen) {
@@ -888,21 +1008,11 @@ export function responsesSSEToAnthropic(
         const out = ensureMessageStart(state);
         // Tool blocks come after text/reasoning per Anthropic convention.
         if (state.thinkingOpen) {
-          out.push(
-            sseEvent("content_block_stop", {
-              type: "content_block_stop",
-              index: state.thinkingIndex,
-            }),
-          );
+          out.push(blockStop(state.thinkingIndex));
           state.thinkingOpen = false;
         }
         if (state.textOpen) {
-          out.push(
-            sseEvent("content_block_stop", {
-              type: "content_block_stop",
-              index: state.textIndex,
-            }),
-          );
+          out.push(blockStop(state.textIndex));
           state.textOpen = false;
         }
         if (!state.toolBlocks.has(item.call_id)) {
@@ -955,36 +1065,46 @@ export function responsesSSEToAnthropic(
       ];
     }
 
-    case "response.completed": {
+    // Each block ends with its own item, before the next one starts.
+    case "response.output_item.done": {
+      const item = data?.item;
+      if (item?.type === "message" && state.textOpen) {
+        state.textOpen = false;
+        return [blockStop(state.textIndex)];
+      }
+      const tool = state.toolBlocks.get(item?.call_id);
+      if (item?.type === "function_call" && tool) {
+        state.toolBlocks.delete(item.call_id);
+        return [blockStop(tool.index)];
+      }
+      return [];
+    }
+
+    case "response.completed":
+    case "response.incomplete": {
       const r = data?.response;
-      if (r?.usage) {
-        state.inputTokens = r.usage.input_tokens || 0;
-        state.outputTokens = r.usage.output_tokens || 0;
-      }
-      if (r?.status === "incomplete" && state.stopReason === "end_turn") {
-        state.stopReason = "max_tokens";
-      }
+      if (r?.status === "incomplete") state.stopReason = anthropicCutReason(r);
       const out = ensureMessageStart(state);
       out.push(...closeOpenBlocks(state));
       out.push(
         sseEvent("message_delta", {
           type: "message_delta",
           delta: { stop_reason: state.stopReason, stop_sequence: null },
-          usage: { output_tokens: state.outputTokens },
+          usage: anthropicUsage(r?.usage),
         }),
       );
       out.push(sseEvent("message_stop", { type: "message_stop" }));
       return out;
     }
 
-    case "response.failed": {
-      const msg = data?.response?.error?.message || "Upstream error";
+    case "response.failed":
+    case "error": {
       const out = ensureMessageStart(state);
       out.push(...closeOpenBlocks(state));
       out.push(
         sseEvent("error", {
           type: "error",
-          error: { type: "upstream_error", message: msg },
+          error: { type: "upstream_error", message: streamError(data).message },
         }),
       );
       return out;

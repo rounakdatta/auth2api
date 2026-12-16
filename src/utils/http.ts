@@ -6,10 +6,14 @@ import {
   AvailableAccount,
 } from "../accounts/manager";
 import { rateLimitedUntil } from "../accounts/allowance";
+import type { Rotation } from "../accounts/rotation";
 import { ProviderId } from "../auth/types";
 import { Config, isDebugLevel } from "../config";
 
 export const MAX_RETRIES = 3;
+// What another account of the same vendor may well answer. The rest is not
+// about the account: a 4xx turns down the request, and Anthropic's 529 says
+// that the whole of it is overloaded.
 export const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 export function classifyFailure(status: number): AccountFailureKind {
@@ -81,8 +85,11 @@ export function accountUnavailable(
   resp.status(status).json({ error: { message } });
 }
 
-export interface ProxyOptions {
+/** One way to answer a request: a provider's accounts, and how to ask them. */
+export interface Route {
   manager: AccountManager;
+  /** The model this route asks for; recorded in the stats. */
+  model?: string;
   upstream: (
     account: AvailableAccount,
     signal: AbortSignal,
@@ -94,8 +101,18 @@ export interface ProxyOptions {
    * client hitting Anthropic upstream) so we don't leak provider-shaped errors.
    */
   errorAdapter?: (status: number, body: string) => any;
-  maxRetries?: number;
 }
+
+/**
+ * A request that several providers can answer: one route each, and the
+ * rotation that says which account's turn it is.
+ */
+export interface RouteChoice {
+  routes: Route[];
+  accounts: Pick<Rotation, "getNextAccount">;
+}
+
+export type ProxyOptions = (Route | RouteChoice) & { maxRetries?: number };
 
 function waitForRetry(ms: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false);
@@ -124,8 +141,14 @@ export async function proxyWithRetry(
   config: Config,
   options: ProxyOptions,
 ): Promise<void> {
-  const { manager } = options;
+  const { routes, accounts } =
+    "routes" in options
+      ? options
+      : { routes: [options], accounts: options.manager };
   const maxRetries = options.maxRetries ?? MAX_RETRIES;
+  // The providers that may still answer this request.
+  const open = new Set(routes.map((r) => r.manager.provider));
+  let route = routes[0];
   let lastStatus = 500;
   let lastErrBody = "";
   let lastRetryAfter: string | null = null;
@@ -141,11 +164,17 @@ export async function proxyWithRetry(
 
   try {
     for (let attempt = 0; attempt < maxRetries; attempt++) {
-      const result = manager.getNextAccount();
+      const result = accounts.getNextAccount(open);
       if (!result.account) {
-        return accountUnavailable(resp, result, manager.provider);
+        // Turned down by those who could be asked: the client hears their own
+        // words, not that nobody else is free.
+        if (attempt > 0 && !RETRYABLE_STATUSES.has(lastStatus)) break;
+        return accountUnavailable(resp, result, route.manager.provider);
       }
       const account = result.account;
+      route =
+        routes.find((r) => r.manager.provider === account.provider) ?? route;
+      const { manager } = route;
       manager.recordAttempt(account.token.email);
       // Surface upstream account attribution to the per-request stats slot
       // (set by server.ts requireApiKey middleware). Done here so failure
@@ -155,13 +184,15 @@ export async function proxyWithRetry(
       if (statsCtx) {
         statsCtx.accountEmail = account.token.email;
         statsCtx.provider = manager.provider;
+        if (route.model) statsCtx.model = route.model;
       }
 
       let upstream: Response;
       try {
-        upstream = await options.upstream(account, requestController.signal);
+        upstream = await route.upstream(account, requestController.signal);
       } catch (err: any) {
         if (requestController.signal.aborted) return;
+        lastStatus = 502;
         tagStatsFailure(resp, "network", manager.provider);
         manager.recordFailure(account.token.email, "network", err.message);
         if (isDebugLevel(config.debug, "errors")) {
@@ -181,14 +212,14 @@ export async function proxyWithRetry(
         return;
       }
 
-      // Anthropic reports the account's allowance on every response, success
-      // or not; the account choice works from it (AccountManager.rank).
+      // Anthropic and ChatGPT report the account's allowance on every
+      // response, success or not; the account choice works from it (Rotation).
       manager.recordAllowance(account.token.email, upstream.headers);
 
       if (upstream.ok) {
         tagStatsFailure(resp, null, manager.provider);
         try {
-          await options.success(upstream, account);
+          await route.success(upstream, account);
         } catch (err: any) {
           if (requestController.signal.aborted || resp.destroyed) return;
           tagStatsFailure(resp, "handler_error", manager.provider);
@@ -236,14 +267,22 @@ export async function proxyWithRetry(
         // burn a freshly rotated refresh token for nothing, and on Codex this
         // races with the documented refresh_token_reused failure mode
         // (openai/codex#10332).
-        if (!refreshedAccounts.has(account.token.email)) {
-          refreshedAccounts.add(account.token.email);
+        const id = `${manager.provider} ${account.token.email}`;
+        if (!refreshedAccounts.has(id)) {
+          refreshedAccounts.add(id);
           const refreshed = await manager.refreshAccount(account.token.email);
           if (refreshed) {
             attempt--;
             continue;
           }
+        } else {
+          // Rested for a while, rather than renewed again at each request.
+          const detail = "refused right after its renewal";
+          manager.recordFailure(account.token.email, "auth", detail);
         }
+        // It is out (a failed refresh records that itself); another account
+        // need not wait.
+        continue;
       } else if (
         lastStatus === 403 ||
         lastStatus === 429 ||
@@ -255,16 +294,22 @@ export async function proxyWithRetry(
           account.token.email,
           classifyFailure(lastStatus),
           undefined,
-          lastStatus === 429 && manager.provider === "anthropic"
-            ? rateLimitedUntil(upstream.headers)
+          lastStatus === 429
+            ? rateLimitedUntil(upstream.headers, Date.now(), lastErrBody)
             : undefined,
         );
       }
-      // Other 4xx (400, 404, 422, …) are client request errors — the account is
-      // healthy, the request body is bad. Do NOT cool down the account, and do
-      // NOT retry; surface the upstream error to the client immediately.
-
-      if (!RETRYABLE_STATUSES.has(lastStatus)) break;
+      // Otherwise none of this provider's accounts will answer it. In a model
+      // group another provider may: the vendors differ in what they accept,
+      // and are seldom overloaded together.
+      if (!RETRYABLE_STATUSES.has(lastStatus)) {
+        if (open.size === 1) break;
+        open.delete(manager.provider);
+        console.error(
+          `${tag}: ${manager.provider} turned down ${route.model ?? "a request"} (${lastStatus}), asking another provider: ${lastErrBody.slice(0, 300)}`,
+        );
+        continue;
+      }
       if (attempt < maxRetries - 1) {
         const shouldContinue = await waitForRetry(
           (attempt + 1) * 1000,
@@ -292,7 +337,7 @@ export async function proxyWithRetry(
   // Translate upstream error body if an adapter is provided. This prevents
   // provider-shaped errors (e.g. Anthropic JSON, Codex JSON) leaking into a
   // client expecting OpenAI Chat error shape.
-  const adapter = options.errorAdapter;
+  const adapter = route.errorAdapter;
   if (adapter) {
     try {
       const translated = adapter(lastStatus, lastErrBody);

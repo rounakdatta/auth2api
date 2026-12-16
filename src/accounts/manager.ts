@@ -2,18 +2,14 @@ import { ProviderId, TokenData } from "../auth/types";
 import { saveToken, loadAllTokens } from "../auth/token-storage";
 import { getDeviceId } from "../utils/common";
 import { RefreshTokenExhaustedError } from "../auth/refresh-errors";
-import {
-  Allowance,
-  limitIsAccountWide,
-  readAllowance,
-  servesOnExtraUsage,
-} from "./allowance";
+import { Allowance, readAllowance } from "./allowance";
+import { Rotation } from "./rotation";
 
 // Reauth-required cooldown: long enough that the account doesn't keep
 // hitting the upstream, but bounded so a re-login auto-recovers next sweep.
 const REAUTH_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
-// An account whose allowance Anthropic says is spent sits out until the refill
+// An account whose allowance its provider says is spent sits out until the refill
 // time it names, but no longer than this before it may be asked again: limits
 // do lift early (a raised spend cap, a reset after an incident). It is only
 // asked when it is the best choice left (see rank), so while another account
@@ -95,7 +91,7 @@ export function extractUsage(resp: any): UsageData {
   };
 }
 
-interface AccountState {
+export interface AccountState {
   token: TokenData;
   cooldownUntil: number;
   failureCount: number;
@@ -113,7 +109,9 @@ interface AccountState {
   totalCacheReadInputTokens: number;
   totalReasoningOutputTokens: number;
   refreshPromise: Promise<boolean> | null;
-  /** What Anthropic's latest response said about this account's allowance. */
+  /** Its token is newer than the one on disk, which could not be written. */
+  unsaved: boolean;
+  /** What its latest response said about this account's allowance. */
   allowance: Allowance | null;
   /** When it was last chosen in order to hear its allowance (epoch ms). */
   askedAt: number;
@@ -140,7 +138,7 @@ export interface AccountSnapshot {
   refreshing: boolean;
   /** Codex only — chatgpt_plan_type claim ("plus", "pro", "free", …). */
   planType?: string;
-  /** Anthropic only — what its latest response said about its allowance. */
+  /** What its latest response said about its allowance (not for Cursor). */
   allowance: Allowance | null;
 }
 
@@ -159,40 +157,6 @@ export type AccountResult =
       failureKind: AccountFailureKind | null;
       retryAfterMs: number | null;
     };
-
-const STICKY_MIN_MS = 20 * 60 * 1000; // 20 minutes
-const STICKY_MAX_MS = 60 * 60 * 1000; // 60 minutes
-
-function randomStickyDuration(): number {
-  return STICKY_MIN_MS + Math.random() * (STICKY_MAX_MS - STICKY_MIN_MS);
-}
-
-// AccountManager.rank classes, best first.
-const RANK_ASK = 0;
-const RANK_PLAN = 1;
-const RANK_EXTRA_USAGE = 2;
-// An account that was asked and still said nothing ranks as plan allowance
-// that refills last: it takes its turn after the accounts known to refill
-// sooner.
-const UNKNOWN_REFILL = Number.MAX_SAFE_INTEGER;
-
-/** Orders AccountManager ranks element by element; a missing element is 0. */
-function compareRank(a: number[], b: number[]): number {
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const d = (a[i] ?? 0) - (b[i] ?? 0);
-    if (d !== 0) return d;
-  }
-  return 0;
-}
-
-// Lower = more recoverable, preferred when all accounts are unavailable
-const FAILURE_PRIORITY: Record<AccountFailureKind, number> = {
-  rate_limit: 0,
-  server: 1,
-  network: 2,
-  forbidden: 3,
-  auth: 4,
-};
 
 export type RefreshFn = (refreshToken: string) => Promise<TokenData>;
 
@@ -230,9 +194,7 @@ function buildAvailableAccount(
 
 export class AccountManager {
   private accounts: Map<string, AccountState> = new Map();
-  private accountOrder: string[] = []; // emails in insertion order for round-robin
-  private lastUsedIndex: number = -1;
-  private stickyUntil: number = 0; // timestamp until which current account is sticky
+  private rotation = new Rotation([this]);
   private authDir: string;
   private refreshTimer: NodeJS.Timeout | null = null;
   private statsTimer: NodeJS.Timeout | null = null;
@@ -255,7 +217,6 @@ export class AccountManager {
       // Backfill provider in case storage layer missed it (defensive).
       if (!token.provider) token.provider = this.provider;
       this.accounts.set(token.email, this.createAccountState(token));
-      this.accountOrder.push(token.email);
     }
     console.log(`[${this.provider}] loaded ${this.accounts.size} account(s)`);
   }
@@ -271,6 +232,8 @@ export class AccountManager {
    *   - existing email, accessToken changed → token replaced, cooldown +
    *     lastError cleared, stats preserved
    *   - existing email, accessToken identical → unchanged
+   *   - existing email, renewed here but not yet saved → kept, and saved,
+   *     unless the one on disk is from a login since
    *   - existing in memory but absent on disk → kept (preserves stats; user
    *     must restart to drop)
    *
@@ -308,7 +271,6 @@ export class AccountManager {
       const existing = this.accounts.get(token.email);
       if (!existing) {
         this.accounts.set(token.email, this.createAccountState(token));
-        this.accountOrder.push(token.email);
         stats.added.push(token.email);
         continue;
       }
@@ -323,9 +285,18 @@ export class AccountManager {
         stats.unchanged.push(token.email);
         continue;
       }
+      // What the disk still has of a renewal it would not take is the login
+      // that the renewal used up.
+      const at = (t: TokenData) => Date.parse(t.lastRefreshAt ?? "") || 0;
+      if (existing.unsaved && at(token) <= at(existing.token)) {
+        this.save(existing);
+        stats.unchanged.push(token.email);
+        continue;
+      }
       // Token rotated on disk — replace in place and clear failure state, but
       // preserve stats (operational continuity for the operator).
       existing.token = token;
+      existing.unsaved = false;
       existing.cooldownUntil = 0;
       existing.failureCount = 0;
       existing.lastFailureKind = null;
@@ -364,148 +335,29 @@ export class AccountManager {
       state.lastSuccessAt = new Date().toISOString();
       state.lastRefreshAt = new Date().toISOString();
       this.accounts.set(token.email, state);
-      this.accountOrder.push(token.email);
     }
 
     saveToken(this.authDir, token);
   }
 
-  /**
-   * Which account to prefer, from what Anthropic last said about it. Lower
-   * sorts first:
-   *   [ASK]            not heard from yet, or the week it described has
-   *                    ended: ask it, so the choice works from facts; once
-   *                    a stretch at most, as it may keep saying nothing
-   *   [PLAN, t]        within its plan allowance: the week that refills
-   *                    soonest (t) first, since whatever is left of it is
-   *                    lost at the refill, while the other accounts'
-   *                    allowance stays in reserve
-   *   [EXTRA_USAGE, t] a limit hit (a window, or one model's cap), so it
-   *                    serves on paid extra usage or not at all: only when no
-   *                    account has plan allowance left
-   * A cap on one model alone, with no extra usage paid, leaves the account
-   * on [PLAN]: it still serves the other models.
-   * When no account of this manager reports an allowance (Codex, Cursor),
-   * all rank [ASK], so they rotate exactly as before.
-   */
-  private rank(acct: AccountState, now: number, reporting: boolean): number[] {
-    const allowance = acct.allowance;
-    const week = allowance?.windows["7d"];
-    if (!allowance || !week || week.resetsAt === null || week.resetsAt <= now) {
-      return reporting && now - acct.askedAt < STICKY_MAX_MS
-        ? [RANK_PLAN, UNKNOWN_REFILL]
-        : [RANK_ASK];
-    }
-    const limitHit =
-      (allowance.status === "rejected" &&
-        allowance.resetsAt !== null &&
-        allowance.resetsAt > now &&
-        (servesOnExtraUsage(allowance) || limitIsAccountWide(allowance))) ||
-      Object.values(allowance.windows).some(
-        (w) =>
-          w.status === "rejected" && w.resetsAt !== null && w.resetsAt > now,
-      );
-    return [limitHit ? RANK_EXTRA_USAGE : RANK_PLAN, week.resetsAt];
+  /** The account that serves the next request: see Rotation. */
+  getNextAccount(): AccountResult {
+    return this.rotation.getNextAccount();
   }
 
-  /**
-   * Sticky account selection. The current account keeps serving for a
-   * sticky 20-60 min, so prompt caches stay warm and a brief failure
-   * elsewhere does not pull traffic back and forth. When that ends, or the
-   * account cools down, the best-ranked account not in cooldown serves (see
-   * rank), taking turns with any that rank equal. The one exception: an
-   * account that has started on paid extra usage gives way at once to one
-   * with plan allowance.
-   */
-  getNextAccount(): AccountResult {
-    const count = this.accountOrder.length;
-    if (count === 0) {
-      return { account: null, failureKind: null, retryAfterMs: null };
-    }
+  /** Every account, in the order they were added. For Rotation. */
+  states(): AccountState[] {
+    return [...this.accounts.values()];
+  }
 
-    const now = Date.now();
-    const stateAt = (idx: number) => this.accounts.get(this.accountOrder[idx])!;
-    const usable = (idx: number) => stateAt(idx).cooldownUntil <= now;
-    const reporting = [...this.accounts.values()].some(
-      (a) => a.allowance !== null,
+  /** What a request needs to go out on this account. */
+  available(acct: AccountState): AvailableAccount {
+    return buildAvailableAccount(
+      this.authDir,
+      acct.token.email,
+      acct.token,
+      this.provider,
     );
-    const rankAt = (idx: number) => this.rank(stateAt(idx), now, reporting);
-    const serve = (idx: number): AccountResult => ({
-      account: buildAvailableAccount(
-        this.authDir,
-        this.accountOrder[idx],
-        stateAt(idx).token,
-        this.provider,
-      ),
-    });
-
-    let best: number[] | null = null;
-    for (let idx = 0; idx < count; idx++) {
-      if (usable(idx) && (!best || compareRank(rankAt(idx), best) < 0)) {
-        best = rankAt(idx);
-      }
-    }
-
-    if (best) {
-      const current = this.lastUsedIndex;
-      if (
-        current >= 0 &&
-        now < this.stickyUntil &&
-        usable(current) &&
-        !(rankAt(current)[0] === RANK_EXTRA_USAGE && best[0] < RANK_EXTRA_USAGE)
-      ) {
-        return serve(current);
-      }
-
-      const startIdx = current >= 0 ? current + 1 : 0;
-      for (let i = 0; i < count; i++) {
-        const idx = (startIdx + i) % count;
-        if (usable(idx) && compareRank(rankAt(idx), best) === 0) {
-          this.lastUsedIndex = idx;
-          // Asking an unheard-from account is one request, not a stretch:
-          // the next request chooses again, from what it said.
-          const asking = best[0] === RANK_ASK && reporting;
-          if (asking) stateAt(idx).askedAt = now;
-          this.stickyUntil = asking ? now : now + randomStickyDuration();
-          return serve(idx);
-        }
-      }
-    }
-
-    // All accounts in cooldown. Say when the first one that waiting can
-    // bring back is back: a spent allowance can sit out for hours while
-    // another account is seconds from serving again.
-    const recoverable = (kind: AccountFailureKind) =>
-      kind !== "auth" && kind !== "forbidden";
-    const firstAcct = this.accounts.get(this.accountOrder[0])!;
-    let bestKind: AccountFailureKind = firstAcct.lastFailureKind ?? "network";
-    let bestRemainingMs = Math.max(0, firstAcct.cooldownUntil - now);
-    for (const email of this.accountOrder.slice(1)) {
-      const acct = this.accounts.get(email)!;
-      const kind = acct.lastFailureKind ?? "network";
-      const remainingMs = Math.max(0, acct.cooldownUntil - now);
-      const better =
-        recoverable(kind) !== recoverable(bestKind)
-          ? recoverable(kind)
-          : recoverable(kind)
-            ? remainingMs < bestRemainingMs ||
-              (remainingMs === bestRemainingMs &&
-                FAILURE_PRIORITY[kind] < FAILURE_PRIORITY[bestKind])
-            : FAILURE_PRIORITY[kind] < FAILURE_PRIORITY[bestKind] ||
-              (FAILURE_PRIORITY[kind] === FAILURE_PRIORITY[bestKind] &&
-                remainingMs < bestRemainingMs);
-      if (better) {
-        bestKind = kind;
-        bestRemainingMs = remainingMs;
-      }
-    }
-
-    const isRecoverable = recoverable(bestKind);
-    return {
-      account: null,
-      failureKind: bestKind,
-      retryAfterMs: isRecoverable ? bestRemainingMs : null,
-    };
   }
 
   recordAttempt(email: string): void {
@@ -712,12 +564,26 @@ export class AccountManager {
     try {
       const now = Date.now();
       for (const acct of this.accounts.values()) {
+        if (acct.unsaved) this.save(acct);
         if (this.shouldRefresh(acct, now)) {
           await this.refreshAccount(acct.token.email);
         }
       }
     } finally {
       this.refreshing = false;
+    }
+  }
+
+  /** Keeps the account's token for the next start. */
+  private save(acct: AccountState): void {
+    try {
+      saveToken(this.authDir, acct.token);
+      acct.unsaved = false;
+    } catch (err: any) {
+      acct.unsaved = true; // the next sweep tries again
+      console.error(
+        `[${this.provider}] could not save the new token of ${acct.token.email}: ${err.message}`,
+      );
     }
   }
 
@@ -732,17 +598,20 @@ export class AccountManager {
       const newToken: TokenData = {
         ...acct.token,
         ...refreshed,
-        email: refreshed.email || acct.token.email,
+        // Its name stays: the file, the device id and the stats go by it. A
+        // seeded account's is a label, not the address the provider returns;
+        // taking that would save the new token under a second file and leave
+        // the used-up one to be loaded, and refused, at the next start.
+        email: acct.token.email,
         provider: this.provider,
         // Some providers omit accountUuid on refresh — keep the original.
         accountUuid: refreshed.accountUuid || acct.token.accountUuid,
         lastRefreshAt: refreshAt,
       };
-      // Persist BEFORE mutating in-memory state or releasing the lock — if the
-      // disk write fails we want the old token to remain in-memory so the next
-      // attempt can retry from a known state.
-      saveToken(this.authDir, newToken);
+      // The provider has retired the old refresh token, so from here on this
+      // is the login, whether or not the disk takes it.
       acct.token = newToken;
+      this.save(acct);
       // A fresh token does not refill a spent allowance: a rate-limit
       // cooldown stands.
       if (acct.lastFailureKind !== "rate_limit") {
@@ -807,6 +676,7 @@ export class AccountManager {
       totalCacheReadInputTokens: 0,
       totalReasoningOutputTokens: 0,
       refreshPromise: null,
+      unsaved: false,
       allowance: null,
       askedAt: 0,
     };

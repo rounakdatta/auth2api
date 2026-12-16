@@ -478,6 +478,10 @@ test("does not double-refresh when the second request also 401s (refresh-token-r
     1,
     `expected one refresh, saw ${refreshCalls}; calls: ${JSON.stringify(calls)}`,
   );
+  // Nor once per request after that: the account rests, and says why.
+  const [account] = manager.getSnapshots();
+  assert.equal(account.available, false);
+  assert.equal(account.lastError, "auth: refused right after its renewal");
 });
 
 test("returns rate limited when the configured account is cooled down", async (t) => {
@@ -1620,11 +1624,20 @@ function codexResponsesSseBody(textParts: string[]): string {
       delta: t,
     });
   }
+  out += ev("response.output_item.done", {
+    type: "response.output_item.done",
+    item: {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "output_text", text: textParts.join("") }],
+    },
+  });
   out += ev("response.completed", {
     type: "response.completed",
     response: {
       id: "resp_x",
       status: "completed",
+      output: [],
       usage: { input_tokens: 3, output_tokens: 4 },
     },
   });
@@ -1761,8 +1774,8 @@ test("codex /v1/messages translates Anthropic → Responses upstream and SSE →
   assert.equal(receivedUpstreamBody.instructions, "You are helpful.");
   assert.ok(Array.isArray(receivedUpstreamBody.input));
   assert.equal(receivedUpstreamBody.stream, true);
-  // max_output_tokens stripped (anthropic max_tokens must not pass through).
-  assert.equal(receivedUpstreamBody.max_output_tokens, undefined);
+  // The client's limit, with room for the reasoning it did not ask for.
+  assert.equal(receivedUpstreamBody.max_output_tokens, 50 + 16384);
   // Output is Anthropic Messages SSE.
   assert.match(streamResp.body, /event: message_start/);
   assert.match(streamResp.body, /"model":"gpt-5.5"/);
@@ -1790,11 +1803,10 @@ test("codex /v1/messages translates Anthropic → Responses upstream and SSE →
 });
 
 test("codex /v1/responses sanitises body, forces upstream stream:true, and aggregates non-stream", async (t) => {
-  // Regression cover for the "Codex Responses passthrough still violates new
-  // streaming contract" review: client may send public-Responses fields like
-  // max_output_tokens/parallel_tool_calls or stream:false, but the codex
-  // backend rejects all of those. The handler must strip them, force the
-  // upstream to stream, and aggregate locally if the client wanted JSON.
+  // A client may send public-Responses fields like temperature, or
+  // stream:false, which the codex backend rejects. The handler must leave
+  // them out, have the upstream stream, and aggregate locally if the client
+  // wanted JSON; what the backend does take goes through.
   const authDir = fs.mkdtempSync(path.join(os.tmpdir(), "auth2api-smoke-"));
   saveToken(
     authDir,
@@ -1825,9 +1837,8 @@ test("codex /v1/responses sanitises body, forces upstream stream:true, and aggre
     fs.rmSync(authDir, { recursive: true, force: true });
   });
 
-  // Client sends stream:false plus the two fields codex-backend rejects.
   // We expect:
-  //   - upstream body was sanitised (no max_output_tokens / parallel_tool_calls)
+  //   - upstream body was sanitised (no temperature, no metadata)
   //   - upstream body has stream:true (forced by the handler)
   //   - response is a single Responses JSON, not SSE
   const jsonResp = await requestJson({
@@ -1842,13 +1853,17 @@ test("codex /v1/responses sanitises body, forces upstream stream:true, and aggre
       ],
       max_output_tokens: 64,
       parallel_tool_calls: false,
+      temperature: 0.2,
+      metadata: { run: "7" },
       stream: false,
     },
   });
   assert.equal(jsonResp.status, 200);
   assert.equal(receivedUpstreamBody.stream, true);
-  assert.equal(receivedUpstreamBody.max_output_tokens, undefined);
-  assert.equal(receivedUpstreamBody.parallel_tool_calls, undefined);
+  assert.equal(receivedUpstreamBody.max_output_tokens, 64);
+  assert.equal(receivedUpstreamBody.parallel_tool_calls, false);
+  assert.ok(!("temperature" in receivedUpstreamBody));
+  assert.ok(!("metadata" in receivedUpstreamBody));
   // The handler emits the completed response verbatim — id/status/usage all
   // come straight from the upstream's response.completed event.
   assert.equal(jsonResp.body.id, "resp_x");
@@ -1866,17 +1881,22 @@ test("codex /v1/responses sanitises body, forces upstream stream:true, and aggre
       input: [
         { role: "user", content: [{ type: "input_text", text: "ping" }] },
       ],
-      max_output_tokens: 64,
+      temperature: 0.2,
       stream: true,
     },
   });
   assert.equal(streamResp.status, 200);
   // Sanitisation applies to the streaming path too.
-  assert.equal(receivedUpstreamBody.max_output_tokens, undefined);
+  assert.ok(!("temperature" in receivedUpstreamBody));
   assert.equal(receivedUpstreamBody.stream, true);
   assert.match(streamResp.body, /event: response\.output_text\.delta/);
   assert.match(streamResp.body, /"delta":"pong"/);
-  assert.match(streamResp.body, /event: response\.completed/);
+  // The backend left the finished response's `output` empty; the client gets
+  // it filled, as from the public API.
+  const last = streamResp.body
+    .split("event: response.completed\ndata: ")[1]
+    .split("\n")[0];
+  assert.equal(JSON.parse(last).response.output[0].content[0].text, "pong");
 });
 
 test("codex responses compact proxies standalone compaction endpoint", async (t) => {
@@ -1995,6 +2015,12 @@ test("codex /v1/chat/completions non-stream still captures final SSE event when 
   const sseNoTrailingNewline =
     ev("response.created", { response: { id: "resp_x", status: "in_progress" } }) +
     ev("response.output_text.delta", { delta: "answer" }) +
+    ev("response.output_item.done", {
+      item: {
+        type: "message",
+        content: [{ type: "output_text", text: "answer" }],
+      },
+    }) +
     `event: response.completed\ndata: ${JSON.stringify({
       response: {
         id: "resp_x",
@@ -2028,7 +2054,7 @@ test("codex /v1/chat/completions non-stream still captures final SSE event when 
     },
   });
   assert.equal(jsonResp.status, 200);
-  // The final delta survives the drain.
+  // The text survives.
   assert.equal(jsonResp.body.choices[0].message.content, "answer");
   // And the response.completed-derived finish_reason makes it through.
   assert.equal(jsonResp.body.choices[0].finish_reason, "stop");
@@ -2046,10 +2072,9 @@ test("codex /v1/responses non-stream splices streamed output_item.done into comp
   //
   // Without the splice, our `/v1/responses` non-stream path would
   // hand back `output: []` plus correct usage — clients would see a
-  // successful 200 with no content. The unit tests cover the drain
-  // helper end of this contract; this smoke locks the handler-level
-  // splice behaviour so a future refactor can't silently regress
-  // the wire-format reconstruction.
+  // successful 200 with no content. The unit tests (codex-reply) cover
+  // the upstream end of this contract; this smoke locks what the client
+  // gets.
   const authDir = fs.mkdtempSync(path.join(os.tmpdir(), "auth2api-smoke-"));
   saveToken(
     authDir,

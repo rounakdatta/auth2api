@@ -2,20 +2,53 @@ import { Request, Response as ExpressResponse } from "express";
 import { Config, isDebugLevel } from "../config";
 import { extractUsage } from "../accounts/manager";
 import { ProviderRegistry } from "../providers/registry";
-import { proxyWithRetry } from "../utils/http";
-import { resolveModel } from "../upstream/translator";
+import { Provider } from "../providers/types";
+import { proxyWithRetry, Route } from "../utils/http";
+import { buildRoutes } from "./routes";
 import { handleStreamingResponse } from "../upstream/streaming";
 import { normalizeCodexResponsesBody } from "../upstream/codex-api";
 import { tagStatsModel, tagStatsUsage } from "../stats/recorder";
 import {
   anthropicToResponsesRequest,
+  loosened,
   responsesToAnthropicMessage,
   responsesSSEToAnthropic,
   makeResponsesToAnthropicState,
-  drainCodexResponsesSse,
 } from "../upstream/responses-translator";
+import { UnsupportedRequest } from "../upstream/unsupported";
 
-function internalError(resp: ExpressResponse): void {
+const ERROR_TYPES: Record<number, string> = {
+  400: "invalid_request_error",
+  401: "authentication_error",
+  403: "permission_error",
+  404: "not_found_error",
+  413: "request_too_large",
+  429: "rate_limit_error",
+};
+
+/** An error of Codex's, {error: {message}} or {detail}, in Anthropic's shape. */
+function anthropicErrorBody(status: number, body: string): any {
+  let message = body;
+  try {
+    const parsed = JSON.parse(body);
+    message = parsed.error?.message ?? parsed.detail ?? body;
+  } catch {
+    /* not JSON: as it came */
+  }
+  return {
+    type: "error",
+    error: { type: ERROR_TYPES[status] ?? "api_error", message },
+  };
+}
+
+function handlerError(tag: string, resp: ExpressResponse, err: any): void {
+  if (err instanceof UnsupportedRequest && !resp.headersSent) {
+    resp
+      .status(400)
+      .json(anthropicErrorBody(400, JSON.stringify({ detail: err.message })));
+    return;
+  }
+  console.error(`${tag} error:`, err.message);
   if (!resp.headersSent) {
     resp.status(500).json({ error: { message: "Internal server error" } });
   } else if (!resp.writableEnded) {
@@ -23,54 +56,48 @@ function internalError(resp: ExpressResponse): void {
   }
 }
 
-/**
- * Codex-specific path for /v1/messages. Translates the Anthropic Messages
- * request into a Responses request, applies codex's required defaults
- * (`stream:true`, `store:false`, `instructions`), forwards to the codex
- * backend, and converts the streaming / non-streaming Responses response
- * back into Anthropic Messages SSE / JSON.
- */
-async function proxyCodexMessages(args: {
+interface RouteArgs {
   req: Request;
   resp: ExpressResponse;
   config: Config;
-  provider: ReturnType<ProviderRegistry["forModel"]>;
+  provider: Provider;
+  /** The client's request, asking for `model`. */
   body: any;
   model: string;
-}): Promise<void> {
+}
+
+/** Codex's path for /v1/messages: Messages → Responses, and back. */
+function codexMessagesRoute(args: RouteArgs): Route {
   const { req, resp, config, provider, body, model } = args;
-  const stream = !!body.stream;
   const responsesBody = normalizeCodexResponsesBody(
     anthropicToResponsesRequest(body),
   );
-  // codex's ChatGPT-account backend rejects `max_output_tokens` even
-  // though the public OpenAI Responses API accepts it. Anthropic Messages
-  // requires `max_tokens` so the translator always emits this field —
-  // strip it here. Same applies to a couple of other fields the
-  // ChatGPT-codex backend doesn't support.
-  delete responsesBody.max_output_tokens;
-  delete responsesBody.parallel_tool_calls;
-  // codex requires stream:true upstream — we aggregate locally for
-  // non-streaming clients.
-  responsesBody.stream = true;
 
   if (isDebugLevel(config.debug, "verbose")) {
     console.log("[DEBUG] Translated Anthropic->Responses body for codex:");
     console.log(JSON.stringify(responsesBody, null, 2));
   }
 
-  await proxyWithRetry("Messages(codex)", resp, config, {
+  return {
     manager: provider.manager,
-    upstream: (account, signal) =>
-      provider.callMessages({
-        body: responsesBody,
-        request: req,
-        account,
-        config,
-        signal,
-      }),
+    model,
+    upstream: async (account, signal) => {
+      const ask = (asked: any) =>
+        provider.callMessages({
+          body: asked,
+          request: req,
+          account,
+          config,
+          signal,
+        });
+      const reply = await ask(responsesBody);
+      const loose = reply.status === 400 && loosened(responsesBody);
+      if (!loose) return reply;
+      const refusal = await reply.clone().text();
+      return refusal.includes("Invalid schema") ? ask(loose) : reply;
+    },
     success: async (upstream, account) => {
-      if (stream) {
+      if (body.stream) {
         const state = makeResponsesToAnthropicState(model);
         const result = await handleStreamingResponse(upstream, resp, {
           onEvent: (event, data) => responsesSSEToAnthropic(event, data, state),
@@ -84,74 +111,68 @@ async function proxyCodexMessages(args: {
             "stream terminated before completion",
           );
         }
-        return;
+      } else {
+        const reply = await upstream.json();
+        const usage = extractUsage(reply);
+        provider.manager.recordSuccess(account.token.email, usage);
+        tagStatsUsage(resp, usage);
+        resp.json(responsesToAnthropicMessage(reply, model));
       }
-
-      // Non-streaming: drain the upstream Responses SSE stream into a
-      // single faux Responses payload, then convert to Anthropic Messages
-      // JSON. Uses the shared drain helper so trailing-line / decoder
-      // flush handling stays in sync with the chat completions and
-      // responses paths.
-      const drained = await drainCodexResponsesSse(upstream);
-      const { textOut, reasoningOut, toolCalls, upstreamError, status, usage } =
-        drained;
-
-      if (upstreamError && !textOut && !reasoningOut && toolCalls.size === 0) {
-        if (!resp.headersSent) {
-          resp.status(502).json({
-            error: { message: upstreamError, type: "upstream_error" },
-          });
-        }
-        provider.manager.recordFailure(
-          account.token.email,
-          "server",
-          upstreamError,
-        );
-        return;
-      }
-
-      const fauxResponses = {
-        status,
-        output: [
-          ...(reasoningOut
-            ? [
-                {
-                  type: "reasoning",
-                  summary: [{ type: "summary_text", text: reasoningOut }],
-                },
-              ]
-            : []),
-          ...(textOut
-            ? [
-                {
-                  type: "message",
-                  content: [{ type: "output_text", text: textOut }],
-                },
-              ]
-            : []),
-          ...Array.from(toolCalls.values()).map((tc) => ({
-            type: "function_call",
-            call_id: tc.id,
-            name: tc.name,
-            arguments: tc.args || "{}",
-          })),
-        ],
-        usage,
-      };
-      const anthropicJson = responsesToAnthropicMessage(fauxResponses, model);
-      const codexMsgUsage = {
-        inputTokens: usage?.input_tokens || 0,
-        outputTokens: usage?.output_tokens || 0,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: usage?.input_tokens_details?.cached_tokens || 0,
-        reasoningOutputTokens:
-          usage?.output_tokens_details?.reasoning_tokens || 0,
-      };
-      provider.manager.recordSuccess(account.token.email, codexMsgUsage);
-      tagStatsUsage(resp, codexMsgUsage);
-      resp.json(anthropicJson);
     },
-  });
+    errorAdapter: anthropicErrorBody,
+  };
+}
+
+/** Claude's own format, so it goes through as it came; Cursor's adapter too. */
+function nativeMessagesRoute(args: RouteArgs): Route {
+  const { req, resp, config, provider, body, model } = args;
+  // Cursor only ever streams; force `stream:true` so the upstream call is
+  // routed through our SSE adapter even when the client asked for a
+  // non-streaming response. We still respond with SSE in that case
+  // because converting Cursor's protobuf reply to Anthropic non-stream
+  // JSON is a separate adapter we haven't written yet.
+  const stream = provider.id === "cursor" ? true : !!body.stream;
+
+  return {
+    manager: provider.manager,
+    model,
+    upstream: (account, signal) => {
+      const cloaked =
+        provider.applyCloaking?.({
+          body,
+          request: req,
+          account,
+          config,
+        }) ?? body;
+      return provider.callMessages({
+        body: cloaked,
+        request: req,
+        account,
+        config,
+        signal,
+      });
+    },
+    success: async (upstream, account) => {
+      if (stream) {
+        const result = await handleStreamingResponse(upstream, resp);
+        if (result.completed) {
+          provider.manager.recordSuccess(account.token.email, result.usage);
+        } else if (!result.clientDisconnected) {
+          provider.manager.recordFailure(
+            account.token.email,
+            "network",
+            "stream terminated before completion",
+          );
+        }
+      } else {
+        const anthropicResp = await upstream.json();
+        const usage = extractUsage(anthropicResp);
+        provider.manager.recordSuccess(account.token.email, usage);
+        tagStatsUsage(resp, usage);
+        resp.json(anthropicResp);
+      }
+    },
+  };
 }
 
 // POST /v1/messages — Anthropic native format passthrough
@@ -180,85 +201,25 @@ export function createMessagesHandler(
         console.log(JSON.stringify(body, null, 2));
       }
 
-      const model = resolveModel(body.model || "claude-sonnet-4-6");
-      const provider = registry.forModel(model);
-      tagStatsModel(resp, model, provider.id);
+      const { candidates, accounts } = registry.target(
+        body.model || "claude-sonnet-4-6",
+      );
+      tagStatsModel(resp, candidates[0].model, candidates[0].provider.id);
 
-      // Codex's upstream is the OpenAI Responses API; route /v1/messages
-      // through a dedicated translator path that converts Anthropic
-      // Messages requests into Responses requests and the streaming /
-      // non-streaming Responses replies back into Anthropic Messages
-      // wire format.
-      if (provider.id === "codex") {
-        await proxyCodexMessages({ req, resp, config, provider, body, model });
-        return;
-      }
-
-      // Cursor speaks OpenAI Responses natively, but its callMessages will
-      // re-encode the SSE stream as Anthropic Messages when invoked through
-      // /v1/messages.
-      if (
-        provider.nativeFormat === "openai-responses" &&
-        provider.id !== "cursor"
-      ) {
-        resp.status(400).json({
-          error: {
-            message: `This model is served by the ${provider.id} provider, which does not support /v1/messages.`,
-            type: "unsupported_endpoint_for_provider",
-            provider: provider.id,
-          },
-        });
-        return;
-      }
-
-      // Cursor only ever streams; force `stream:true` so the upstream call is
-      // routed through our SSE adapter even when the client asked for a
-      // non-streaming response. We still respond with SSE in that case
-      // because converting Cursor's protobuf reply to Anthropic non-stream
-      // JSON is a separate adapter we haven't written yet.
-      const stream = provider.id === "cursor" ? true : !!body.stream;
-
-      await proxyWithRetry("Messages", resp, config, {
-        manager: provider.manager,
-        upstream: (account, signal) => {
-          const cloaked =
-            provider.applyCloaking?.({
-              request: req,
-              account,
-              config,
-            }) ?? body;
-          return provider.callMessages({
-            body: cloaked,
-            request: req,
-            account,
-            config,
-            signal,
-          });
-        },
-        success: async (upstream, account) => {
-          if (stream) {
-            const result = await handleStreamingResponse(upstream, resp);
-            if (result.completed) {
-              provider.manager.recordSuccess(account.token.email, result.usage);
-            } else if (!result.clientDisconnected) {
-              provider.manager.recordFailure(
-                account.token.email,
-                "network",
-                "stream terminated before completion",
-              );
-            }
-          } else {
-            const anthropicResp = await upstream.json();
-            const usage = extractUsage(anthropicResp);
-            provider.manager.recordSuccess(account.token.email, usage);
-            tagStatsUsage(resp, usage);
-            resp.json(anthropicResp);
-          }
-        },
+      const routes = buildRoutes(candidates, body, (candidate, asked) => {
+        const { provider, model } = candidate;
+        const args = { req, resp, config, provider, model, body: asked };
+        // Codex's upstream is the OpenAI Responses API: a dedicated path
+        // translates Anthropic Messages requests into Responses requests and
+        // the replies back. Cursor speaks Responses too, but its callMessages
+        // re-encodes the stream itself when invoked through /v1/messages.
+        return provider.id === "codex"
+          ? codexMessagesRoute(args)
+          : nativeMessagesRoute(args);
       });
+      await proxyWithRetry("Messages", resp, config, { routes, accounts });
     } catch (err: any) {
-      console.error("Messages handler error:", err.message);
-      internalError(resp);
+      handlerError("Messages", resp, err);
     }
   };
 }
@@ -271,8 +232,12 @@ export function createCountTokensHandler(
   return async (req: Request, resp: ExpressResponse): Promise<void> => {
     try {
       const body = req.body;
-      const model = resolveModel(body?.model || "claude-sonnet-4-6");
-      const provider = registry.forModel(model);
+      const { candidates } = registry.target(
+        body?.model || "claude-sonnet-4-6",
+      );
+      // In a group, whichever provider can count answers for all.
+      const { provider, model } =
+        candidates.find((c) => c.provider.callCountTokens) ?? candidates[0];
       tagStatsModel(resp, model, provider.id);
 
       if (!provider.callCountTokens) {
@@ -290,7 +255,13 @@ export function createCountTokensHandler(
       await proxyWithRetry("CountTokens", resp, config, {
         manager: provider.manager,
         upstream: (account, signal) =>
-          callCountTokens({ request: req, account, config, signal }),
+          callCountTokens({
+            body: body?.model ? { ...body, model } : body,
+            request: req,
+            account,
+            config,
+            signal,
+          }),
         success: async (upstream, account) => {
           provider.manager.recordSuccess(account.token.email);
           const data = await upstream.json();
@@ -298,8 +269,7 @@ export function createCountTokensHandler(
         },
       });
     } catch (err: any) {
-      console.error("Count tokens error:", err.message);
-      internalError(resp);
+      handlerError("Count tokens", resp, err);
     }
   };
 }

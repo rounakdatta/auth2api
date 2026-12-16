@@ -44,39 +44,44 @@ export async function* readSseEvents(
   let event = "";
   let finished = false;
 
-  while (!finished) {
-    const r = await reader.read();
-    if (r.done) {
-      buf += decoder.decode();
-      finished = true;
-    } else {
-      buf += decoder.decode(r.value, { stream: true });
-    }
-    const lines = buf.split("\n");
-    // Hold the trailing partial line back unless this is the final
-    // flush, in which case any leftover (un-terminated) line is
-    // consumed too.
-    buf = finished ? "" : (lines.pop() ?? "");
-    for (const raw of lines) {
-      const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-      if (!line) {
-        event = "";
-        continue;
+  try {
+    while (!finished) {
+      const r = await reader.read();
+      if (r.done) {
+        buf += decoder.decode();
+        finished = true;
+      } else {
+        buf += decoder.decode(r.value, { stream: true });
       }
-      if (line.startsWith("event:")) {
-        event = line.slice(6).trim();
-      } else if (line.startsWith("data:")) {
-        const payload = line.slice(5).trim();
-        if (!payload) continue;
-        let parsed: any = null;
-        try {
-          parsed = JSON.parse(payload);
-        } catch {
-          /* leave parsed as null; pass-through for callers that want raw */
+      const lines = buf.split("\n");
+      // Hold the trailing partial line back unless this is the final
+      // flush, in which case any leftover (un-terminated) line is
+      // consumed too.
+      buf = finished ? "" : (lines.pop() ?? "");
+      for (const raw of lines) {
+        const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+        if (!line) {
+          event = "";
+          continue;
         }
-        yield { event, data: parsed };
+        if (line.startsWith("event:")) {
+          event = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          let parsed: any = null;
+          try {
+            parsed = JSON.parse(payload);
+          } catch {
+            /* leave parsed as null; pass-through for callers that want raw */
+          }
+          yield { event, data: parsed };
+        }
       }
     }
+  } finally {
+    // A consumer that has heard enough leaves early.
+    reader.cancel().catch(() => {});
   }
 }
 
@@ -109,7 +114,7 @@ function extractUsageFromSSE(event: string, data: any, usage: UsageData): void {
   }
   // OpenAI Responses stream — usage arrives on response.completed under
   // response.usage (matches codex-rs/codex-api/src/sse/responses.rs).
-  if (event === "response.completed") {
+  if (event === "response.completed" || event === "response.incomplete") {
     const u = data?.response?.usage;
     if (!u) return;
     usage.inputTokens = u.input_tokens || 0;

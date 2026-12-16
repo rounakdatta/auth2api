@@ -2,8 +2,10 @@ import { Request, Response as ExpressResponse } from "express";
 import { Config, isDebugLevel } from "../config";
 import { extractUsage } from "../accounts/manager";
 import { ProviderRegistry } from "../providers/registry";
-import { proxyWithRetry } from "../utils/http";
+import { Provider } from "../providers/types";
+import { proxyWithRetry, Route } from "../utils/http";
 import { tagStatsModel, tagStatsUsage } from "../stats/recorder";
+import { buildRoutes } from "./routes";
 import {
   resolveModel,
   openaiToAnthropic,
@@ -27,8 +29,9 @@ import {
   responsesToChatCompletion,
   responsesSSEToChat,
   makeResponsesToChatState,
-  drainCodexResponsesSse,
 } from "../upstream/responses-translator";
+import { passOnReply } from "../upstream/codex-reply";
+import { UnsupportedRequest } from "../upstream/unsupported";
 
 function openaiErrorBody(status: number, body: string): any {
   try {
@@ -49,7 +52,14 @@ function openaiErrorBody(status: number, body: string): any {
   }
 }
 
-function internalError(resp: ExpressResponse): void {
+function handlerError(tag: string, resp: ExpressResponse, err: any): void {
+  if (err instanceof UnsupportedRequest && !resp.headersSent) {
+    resp.status(400).json({
+      error: { message: err.message, type: "invalid_request_error" },
+    });
+    return;
+  }
+  console.error(`${tag} error:`, err.message);
   if (!resp.headersSent) {
     resp.status(500).json({ error: { message: "Internal server error" } });
   } else if (!resp.writableEnded) {
@@ -57,42 +67,32 @@ function internalError(resp: ExpressResponse): void {
   }
 }
 
-/**
- * Codex-specific path for /v1/chat/completions. Translates the incoming
- * Chat Completions body into a Responses body, applies codex's required
- * defaults (`stream:true`, `store:false`, `instructions`), forwards to
- * the codex backend, then converts the Responses SSE / JSON response
- * back to Chat Completions wire format.
- */
-async function proxyCodexChatCompletions(args: {
+interface RouteArgs {
   req: Request;
   resp: ExpressResponse;
   config: Config;
-  provider: ReturnType<ProviderRegistry["forModel"]>;
+  provider: Provider;
+  /** The client's request, asking for `model`. */
   body: any;
   model: string;
   stream: boolean;
-}): Promise<void> {
+}
+
+/** Codex's path for /v1/chat/completions: Chat → Responses, and back. */
+function codexChatRoute(args: RouteArgs): Route {
   const { req, resp, config, provider, body, model, stream } = args;
   const responsesBody = normalizeCodexResponsesBody(
     chatToResponsesRequest(body),
   );
-  // codex's ChatGPT-account backend rejects a couple of public-Responses
-  // fields. Strip them here — they are not load-bearing and the backend
-  // applies its own caps from the user's ChatGPT plan.
-  delete responsesBody.max_output_tokens;
-  delete responsesBody.parallel_tool_calls;
-  // Codex requires stream:true upstream. For non-streaming clients we
-  // drive a streaming upstream and aggregate locally before responding.
-  responsesBody.stream = true;
 
   if (isDebugLevel(config.debug, "verbose")) {
     console.log("[DEBUG] Translated Chat->Responses body for codex:");
     console.log(JSON.stringify(responsesBody, null, 2));
   }
 
-  await proxyWithRetry("ChatCompletions(codex)", resp, config, {
+  return {
     manager: provider.manager,
+    model,
     upstream: (account, signal) =>
       provider.callMessages({
         body: responsesBody,
@@ -103,7 +103,8 @@ async function proxyCodexChatCompletions(args: {
       }),
     success: async (upstream, account) => {
       if (stream) {
-        const state = makeResponsesToChatState(model);
+        const includeUsage = body.stream_options?.include_usage !== false;
+        const state = makeResponsesToChatState(model, includeUsage);
         const result = await handleStreamingResponse(upstream, resp, {
           onEvent: (event, data) => responsesSSEToChat(event, data, state),
         });
@@ -116,113 +117,34 @@ async function proxyCodexChatCompletions(args: {
             "stream terminated before completion",
           );
         }
-        return;
+      } else {
+        const reply = await upstream.json();
+        const usage = extractUsage(reply);
+        provider.manager.recordSuccess(account.token.email, usage);
+        tagStatsUsage(resp, usage);
+        resp.json(responsesToChatCompletion(reply, model));
       }
-
-      // Non-streaming: collect the upstream Responses SSE and reassemble
-      // into a single chat.completion JSON. We rely on the shared
-      // drain helper so the trailing-buffer/decoder-flush bug stays
-      // fixed in lockstep with the messages and responses paths.
-      const drained = await drainCodexResponsesSse(upstream);
-      const { textOut, reasoningOut, toolCalls, upstreamError, status, usage } =
-        drained;
-
-      if (upstreamError && !textOut && !reasoningOut && toolCalls.size === 0) {
-        if (!resp.headersSent) {
-          resp.status(502).json({
-            error: { message: upstreamError, type: "upstream_error" },
-          });
-        }
-        provider.manager.recordFailure(
-          account.token.email,
-          "server",
-          upstreamError,
-        );
-        return;
-      }
-
-      const fauxResponses = {
-        status,
-        output: [
-          ...(reasoningOut
-            ? [
-                {
-                  type: "reasoning",
-                  summary: [{ type: "summary_text", text: reasoningOut }],
-                },
-              ]
-            : []),
-          ...(textOut
-            ? [
-                {
-                  type: "message",
-                  content: [{ type: "output_text", text: textOut }],
-                },
-              ]
-            : []),
-          ...Array.from(toolCalls.values()).map((tc) => ({
-            type: "function_call",
-            call_id: tc.id,
-            name: tc.name,
-            arguments: tc.args || "{}",
-          })),
-        ],
-        usage,
-      };
-      const completion = responsesToChatCompletion(fauxResponses, model);
-      const codexChatUsage = {
-        inputTokens: usage?.input_tokens || 0,
-        outputTokens: usage?.output_tokens || 0,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: usage?.input_tokens_details?.cached_tokens || 0,
-        reasoningOutputTokens:
-          usage?.output_tokens_details?.reasoning_tokens || 0,
-      };
-      provider.manager.recordSuccess(account.token.email, codexChatUsage);
-      tagStatsUsage(resp, codexChatUsage);
-      resp.json(completion);
     },
     errorAdapter: openaiErrorBody,
-  });
+  };
 }
 
 /**
- * Codex-specific path for /v1/responses (the public OpenAI Responses API
- * format codex itself speaks natively). Even though the request shape is
- * upstream-native, the codex/ChatGPT-account backend rejects a couple of
- * public Responses fields (`max_output_tokens`, `parallel_tool_calls`)
- * and refuses non-streaming requests outright. To keep the public
- * `/v1/responses` contract honest we apply the same sanitize-and-force-
- * stream-upstream pattern used for `/v1/chat/completions` and
- * `/v1/messages`, then either pass the SSE through or — for clients
- * that asked for `stream:false` — drain the stream locally and re-emit
- * the captured `response.completed` payload as a single JSON body.
+ * Codex's path for /v1/responses, the format its backend speaks itself, less
+ * what it refuses of the public API (see normalizeCodexResponsesBody).
  */
-async function proxyCodexResponses(args: {
-  req: Request;
-  resp: ExpressResponse;
-  config: Config;
-  provider: ReturnType<ProviderRegistry["forModel"]>;
-  body: any;
-  model: string;
-  stream: boolean;
-}): Promise<void> {
+function codexResponsesRoute(args: RouteArgs): Route {
   const { req, resp, config, provider, body, model, stream } = args;
-  const responsesBody = normalizeCodexResponsesBody(body);
-  delete responsesBody.max_output_tokens;
-  delete responsesBody.parallel_tool_calls;
-  // Force the upstream to stream regardless of the client's request — the
-  // backend doesn't support stream:false, and we drain locally below if
-  // the client wants a single JSON body.
-  responsesBody.stream = true;
+  const responsesBody = { ...normalizeCodexResponsesBody(body), stream };
 
   if (isDebugLevel(config.debug, "verbose")) {
     console.log("[DEBUG] Sanitised /v1/responses body for codex:");
     console.log(JSON.stringify(responsesBody, null, 2));
   }
 
-  await proxyWithRetry("Responses(codex)", resp, config, {
+  return {
     manager: provider.manager,
+    model,
     upstream: (account, signal) =>
       provider.callMessages({
         body: responsesBody,
@@ -233,7 +155,9 @@ async function proxyCodexResponses(args: {
       }),
     success: async (upstream, account) => {
       if (stream) {
-        const result = await handleStreamingResponse(upstream, resp);
+        const result = await handleStreamingResponse(upstream, resp, {
+          onEvent: passOnReply(),
+        });
         if (result.completed) {
           provider.manager.recordSuccess(account.token.email, result.usage);
         } else if (!result.clientDisconnected) {
@@ -243,112 +167,16 @@ async function proxyCodexResponses(args: {
             "stream terminated before completion",
           );
         }
-        return;
-      }
-
-      // Non-streaming: drain the SSE and reconstruct the final
-      // Responses JSON. The `response.completed` event from codex
-      // gives us almost the whole envelope (id/status/usage/etc.)
-      // but its `output` field is always `[]` — codex emits the
-      // actual items via separate `response.output_item.done` events
-      // during the stream. We collect those in `outputItems` and
-      // splice them into the completed response here.
-      const drained = await drainCodexResponsesSse(upstream);
-      const {
-        completedResponse,
-        outputItems,
-        upstreamError,
-        usage,
-        textOut,
-        reasoningOut,
-        toolCalls,
-      } = drained;
-
-      if (upstreamError && !completedResponse) {
-        if (!resp.headersSent) {
-          resp.status(502).json({
-            error: { message: upstreamError, type: "upstream_error" },
-          });
-        }
-        provider.manager.recordFailure(
-          account.token.email,
-          "server",
-          upstreamError,
-        );
-        return;
-      }
-
-      let responseBody: any;
-      if (completedResponse) {
-        // Splice the streamed output items into the completed envelope.
-        // Defensive: if upstream ever starts populating `output`
-        // itself, prefer their version; otherwise use the items we
-        // collected.
-        responseBody = {
-          ...completedResponse,
-          output:
-            Array.isArray(completedResponse.output) &&
-            completedResponse.output.length > 0
-              ? completedResponse.output
-              : outputItems,
-        };
       } else {
-        // Fallback: upstream sent deltas but no `response.completed`.
-        // Build the minimum viable Responses payload from the deltas
-        // so the client gets something useful instead of `null`.
-        responseBody = {
-          id: `resp_${Date.now().toString(36)}`,
-          object: "response",
-          created_at: Math.floor(Date.now() / 1000),
-          status: "incomplete",
-          model,
-          output:
-            outputItems.length > 0
-              ? outputItems
-              : [
-                  ...(reasoningOut
-                    ? [
-                        {
-                          type: "reasoning",
-                          summary: [
-                            { type: "summary_text", text: reasoningOut },
-                          ],
-                        },
-                      ]
-                    : []),
-                  ...(textOut
-                    ? [
-                        {
-                          type: "message",
-                          content: [{ type: "output_text", text: textOut }],
-                        },
-                      ]
-                    : []),
-                  ...Array.from(toolCalls.values()).map((tc) => ({
-                    type: "function_call",
-                    call_id: tc.id,
-                    name: tc.name,
-                    arguments: tc.args || "{}",
-                  })),
-                ],
-          usage,
-        };
+        const reply = await upstream.json();
+        const usage = extractUsage(reply);
+        provider.manager.recordSuccess(account.token.email, usage);
+        tagStatsUsage(resp, usage);
+        resp.json(reply);
       }
-
-      const codexRespUsage = {
-        inputTokens: usage?.input_tokens || 0,
-        outputTokens: usage?.output_tokens || 0,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: usage?.input_tokens_details?.cached_tokens || 0,
-        reasoningOutputTokens:
-          usage?.output_tokens_details?.reasoning_tokens || 0,
-      };
-      provider.manager.recordSuccess(account.token.email, codexRespUsage);
-      tagStatsUsage(resp, codexRespUsage);
-      resp.json(responseBody);
     },
     errorAdapter: openaiErrorBody,
-  });
+  };
 }
 
 /**
@@ -358,22 +186,15 @@ async function proxyCodexResponses(args: {
  * `chat.completion` JSON. For `stream:true` we forward the SSE
  * verbatim.
  */
-async function proxyCursorChatCompletions(args: {
-  req: Request;
-  resp: ExpressResponse;
-  config: Config;
-  provider: ReturnType<ProviderRegistry["forModel"]>;
-  body: any;
-  model: string;
-  stream: boolean;
-}): Promise<void> {
+function cursorChatRoute(args: RouteArgs): Route {
   const { req, resp, config, provider, body, model, stream } = args;
   // Always ask the upstream for a stream — Cursor only supports streaming.
   // For non-streaming clients we re-aggregate below before responding.
   const upstreamBody = { ...body, stream: true };
 
-  await proxyWithRetry("ChatCompletions(cursor)", resp, config, {
+  return {
     manager: provider.manager,
+    model,
     upstream: (account, signal) => {
       const cloaked =
         provider.applyCloaking?.({
@@ -475,7 +296,163 @@ async function proxyCursorChatCompletions(args: {
       resp.json(completion);
     },
     errorAdapter: openaiErrorBody,
-  });
+  };
+}
+
+/** Claude's path for /v1/chat/completions: Chat → Messages, and back. */
+function anthropicChatRoute(args: RouteArgs): Route {
+  const { req, resp, config, provider, body, model, stream } = args;
+  const structured =
+    body.response_format?.type === "json_object" ||
+    body.response_format?.type === "json_schema";
+  const translatedBody = openaiToAnthropic(body);
+
+  if (isDebugLevel(config.debug, "verbose")) {
+    console.log("[DEBUG] Translated OpenAI->Anthropic body (before cloaking):");
+    console.log(JSON.stringify(translatedBody, null, 2));
+  }
+
+  return {
+    manager: provider.manager,
+    model,
+    upstream: (account, signal) => {
+      const cloaked =
+        provider.applyCloaking?.({
+          body: translatedBody,
+          request: req,
+          account,
+          config,
+        }) ?? translatedBody;
+      return provider.callMessages({
+        body: cloaked,
+        request: req,
+        account,
+        config,
+        signal,
+        structured,
+      });
+    },
+    success: async (upstream, account) => {
+      if (stream) {
+        const includeUsage = body.stream_options?.include_usage !== false;
+        const state = createStreamState(model, includeUsage);
+        const result = await handleStreamingResponse(upstream, resp, {
+          onEvent: (event, data, usage) =>
+            anthropicSSEToChat(event, data, state, usage),
+        });
+        if (result.completed) {
+          provider.manager.recordSuccess(account.token.email, result.usage);
+        } else if (!result.clientDisconnected) {
+          provider.manager.recordFailure(
+            account.token.email,
+            "network",
+            "stream terminated before completion",
+          );
+        }
+      } else {
+        const anthropicResp = await upstream.json();
+        const usage = extractUsage(anthropicResp);
+        provider.manager.recordSuccess(account.token.email, usage);
+        tagStatsUsage(resp, usage);
+        resp.json(anthropicToOpenai(anthropicResp, model));
+      }
+    },
+    errorAdapter: openaiErrorBody,
+  };
+}
+
+function cursorResponsesRoute(args: RouteArgs): Route {
+  const { req, resp, config, provider, body, model } = args;
+  // Cursor: normalizeCursorResponsesBody forces stream:true and
+  // cursor's transport only emits SSE. We deliberately keep the
+  // legacy "always stream the response back to the client"
+  // behaviour here — converting cursor's openai-responses SSE
+  // into a single Responses JSON for non-stream clients would
+  // need a dedicated aggregator and isn't required by any caller
+  // today (Cursor accounts in the wild call /v1/messages or
+  // /v1/chat/completions).
+  const normalizedBody = normalizeCursorResponsesBody(body);
+  return {
+    manager: provider.manager,
+    model,
+    upstream: (account, signal) =>
+      provider.callMessages({
+        body: normalizedBody,
+        request: req,
+        account,
+        config,
+        signal,
+      }),
+    success: async (upstream, account) => {
+      const result = await handleStreamingResponse(upstream, resp);
+      if (result.completed) {
+        provider.manager.recordSuccess(account.token.email, result.usage);
+      } else if (!result.clientDisconnected) {
+        provider.manager.recordFailure(
+          account.token.email,
+          "network",
+          "stream terminated before completion",
+        );
+      }
+    },
+    errorAdapter: openaiErrorBody,
+  };
+}
+
+/** Claude's path for /v1/responses: Responses → Messages, and back. */
+function anthropicResponsesRoute(args: RouteArgs): Route {
+  const { req, resp, config, provider, body, model, stream } = args;
+  const structured =
+    body.text?.format?.type === "json_object" ||
+    body.text?.format?.type === "json_schema";
+  const translatedBody = responsesToAnthropic(body);
+
+  return {
+    manager: provider.manager,
+    model,
+    upstream: (account, signal) => {
+      const cloaked =
+        provider.applyCloaking?.({
+          body: translatedBody,
+          request: req,
+          account,
+          config,
+        }) ?? translatedBody;
+      return provider.callMessages({
+        body: cloaked,
+        request: req,
+        account,
+        config,
+        signal,
+        structured,
+      });
+    },
+    success: async (upstream, account) => {
+      if (stream) {
+        const state = makeResponsesState();
+        const streamResp = await handleStreamingResponse(upstream, resp, {
+          onEvent: (event, data, usage) =>
+            anthropicSSEToResponses(event, data, state, model, usage),
+        });
+        if (streamResp.completed) {
+          provider.manager.recordSuccess(account.token.email, streamResp.usage);
+        } else if (!streamResp.clientDisconnected) {
+          provider.manager.recordFailure(
+            account.token.email,
+            "network",
+            "stream terminated before completion",
+          );
+        }
+      } else {
+        const anthropicResp = await upstream.json();
+        const usage = extractUsage(anthropicResp);
+        provider.manager.recordSuccess(account.token.email, usage);
+        tagStatsUsage(resp, usage);
+        resp.json(anthropicToResponses(anthropicResp, model));
+      }
+    },
+    errorAdapter: openaiErrorBody,
+  };
 }
 
 // POST /v1/chat/completions — OpenAI Chat Completions format
@@ -500,9 +477,10 @@ export function createChatCompletionsHandler(
       }
 
       const stream = !!body.stream;
-      const model = resolveModel(body.model || "claude-sonnet-4-6");
-      const provider = registry.forModel(model);
-      tagStatsModel(resp, model, provider.id);
+      const { candidates, accounts } = registry.target(
+        body.model || "claude-sonnet-4-6",
+      );
+      tagStatsModel(resp, candidates[0].model, candidates[0].provider.id);
 
       // Cursor's wire protocol is closer to the OpenAI Responses API than to
       // Anthropic Messages, so for Cursor we skip the OpenAI->Anthropic
@@ -510,98 +488,33 @@ export function createChatCompletionsHandler(
       // SSE / JSON natively (responseFormat is selected by `req.path`).
       // Cursor's chat upstream is also stream-only, so for non-streaming
       // requests we let the provider stream internally and aggregate the
-      // pieces here before responding with a single chat.completion JSON.
-      if (provider.id === "cursor") {
-        await proxyCursorChatCompletions({
-          req,
-          resp,
-          config,
-          provider,
-          body,
-          model,
-          stream,
-        });
-        return;
-      }
-
+      // pieces before responding with a single chat.completion JSON.
+      //
       // Codex's upstream is the OpenAI Responses API. Translate the
       // incoming Chat Completions request into a Responses request, hit
       // the codex backend, then translate the Responses response (stream
       // or non-stream) back into Chat Completions wire format.
-      if (provider.id === "codex") {
-        await proxyCodexChatCompletions({
+      const routes = buildRoutes(candidates, body, (candidate, asked) => {
+        const { provider, model } = candidate;
+        const args = {
           req,
           resp,
           config,
           provider,
-          body,
           model,
           stream,
-        });
-        return;
-      }
-
-      const structured =
-        body.response_format?.type === "json_object" ||
-        body.response_format?.type === "json_schema";
-      const translatedBody = openaiToAnthropic(body);
-
-      if (isDebugLevel(config.debug, "verbose")) {
-        console.log(
-          "[DEBUG] Translated OpenAI->Anthropic body (before cloaking):",
-        );
-        console.log(JSON.stringify(translatedBody, null, 2));
-      }
-
+          body: asked,
+        };
+        if (provider.id === "cursor") return cursorChatRoute(args);
+        if (provider.id === "codex") return codexChatRoute(args);
+        return anthropicChatRoute(args);
+      });
       await proxyWithRetry("ChatCompletions", resp, config, {
-        manager: provider.manager,
-        upstream: (account, signal) => {
-          const cloaked =
-            provider.applyCloaking?.({
-              body: translatedBody,
-              request: req,
-              account,
-              config,
-            }) ?? translatedBody;
-          return provider.callMessages({
-            body: cloaked,
-            request: req,
-            account,
-            config,
-            signal,
-            structured,
-          });
-        },
-        success: async (upstream, account) => {
-          if (stream) {
-            const includeUsage = body.stream_options?.include_usage !== false;
-            const state = createStreamState(model, includeUsage);
-            const result = await handleStreamingResponse(upstream, resp, {
-              onEvent: (event, data, usage) =>
-                anthropicSSEToChat(event, data, state, usage),
-            });
-            if (result.completed) {
-              provider.manager.recordSuccess(account.token.email, result.usage);
-            } else if (!result.clientDisconnected) {
-              provider.manager.recordFailure(
-                account.token.email,
-                "network",
-                "stream terminated before completion",
-              );
-            }
-          } else {
-            const anthropicResp = await upstream.json();
-            const usage = extractUsage(anthropicResp);
-            provider.manager.recordSuccess(account.token.email, usage);
-            tagStatsUsage(resp, usage);
-            resp.json(anthropicToOpenai(anthropicResp, model));
-          }
-        },
-        errorAdapter: openaiErrorBody,
+        routes,
+        accounts,
       });
     } catch (err: any) {
-      console.error("Handler error:", err.message);
-      internalError(resp);
+      handlerError("Chat completions", resp, err);
     }
   };
 }
@@ -619,123 +532,35 @@ export function createResponsesHandler(
         return;
       }
 
-      const model = resolveModel(body.model || "claude-sonnet-4-6");
-      const provider = registry.forModel(model);
-      tagStatsModel(resp, model, provider.id);
+      const { candidates, accounts } = registry.target(
+        body.model || "claude-sonnet-4-6",
+      );
+      tagStatsModel(resp, candidates[0].model, candidates[0].provider.id);
 
       // The client-requested streaming intent is captured BEFORE we
       // normalize the upstream body — codex/cursor each force
       // `stream:true` upstream regardless, but the client's original
       // intent decides whether we forward SSE or aggregate locally.
-      const clientWantsStream = !!body.stream;
+      const stream = !!body.stream;
 
-      if (provider.nativeFormat === "openai-responses") {
-        if (provider.id === "codex") {
-          await proxyCodexResponses({
-            req,
-            resp,
-            config,
-            provider,
-            body,
-            model,
-            stream: clientWantsStream,
-          });
-          return;
-        }
-
-        // Cursor: normalizeCursorResponsesBody forces stream:true and
-        // cursor's transport only emits SSE. We deliberately keep the
-        // legacy "always stream the response back to the client"
-        // behaviour here — converting cursor's openai-responses SSE
-        // into a single Responses JSON for non-stream clients would
-        // need a dedicated aggregator and isn't required by any caller
-        // today (Cursor accounts in the wild call /v1/messages or
-        // /v1/chat/completions).
-        const normalizedBody = normalizeCursorResponsesBody(body);
-        await proxyWithRetry("Responses", resp, config, {
-          manager: provider.manager,
-          upstream: (account, signal) =>
-            provider.callMessages({
-              body: normalizedBody,
-              request: req,
-              account,
-              config,
-              signal,
-            }),
-          success: async (upstream, account) => {
-            const result = await handleStreamingResponse(upstream, resp);
-            if (result.completed) {
-              provider.manager.recordSuccess(account.token.email, result.usage);
-            } else if (!result.clientDisconnected) {
-              provider.manager.recordFailure(
-                account.token.email,
-                "network",
-                "stream terminated before completion",
-              );
-            }
-          },
-          errorAdapter: openaiErrorBody,
-        });
-        return;
-      }
-
-      // Anthropic path: translate Responses → Anthropic Messages, then back.
-      const structured =
-        body.text?.format?.type === "json_object" ||
-        body.text?.format?.type === "json_schema";
-      const translatedBody = responsesToAnthropic(body);
-
-      await proxyWithRetry("Responses", resp, config, {
-        manager: provider.manager,
-        upstream: (account, signal) => {
-          const cloaked =
-            provider.applyCloaking?.({
-              body: translatedBody,
-              request: req,
-              account,
-              config,
-            }) ?? translatedBody;
-          return provider.callMessages({
-            body: cloaked,
-            request: req,
-            account,
-            config,
-            signal,
-            structured,
-          });
-        },
-        success: async (upstream, account) => {
-          if (clientWantsStream) {
-            const state = makeResponsesState();
-            const streamResp = await handleStreamingResponse(upstream, resp, {
-              onEvent: (event, data, usage) =>
-                anthropicSSEToResponses(event, data, state, model, usage),
-            });
-            if (streamResp.completed) {
-              provider.manager.recordSuccess(
-                account.token.email,
-                streamResp.usage,
-              );
-            } else if (!streamResp.clientDisconnected) {
-              provider.manager.recordFailure(
-                account.token.email,
-                "network",
-                "stream terminated before completion",
-              );
-            }
-          } else {
-            const anthropicResp = await upstream.json();
-            const usage = extractUsage(anthropicResp);
-            provider.manager.recordSuccess(account.token.email, usage);
-            tagStatsUsage(resp, usage);
-            resp.json(anthropicToResponses(anthropicResp, model));
-          }
-        },
-        errorAdapter: openaiErrorBody,
+      const routes = buildRoutes(candidates, body, (candidate, asked) => {
+        const { provider, model } = candidate;
+        const args = {
+          req,
+          resp,
+          config,
+          provider,
+          model,
+          stream,
+          body: asked,
+        };
+        if (provider.id === "cursor") return cursorResponsesRoute(args);
+        if (provider.id === "codex") return codexResponsesRoute(args);
+        return anthropicResponsesRoute(args);
       });
+      await proxyWithRetry("Responses", resp, config, { routes, accounts });
     } catch (err: any) {
-      console.error("Responses handler error:", err.message);
-      internalError(resp);
+      handlerError("Responses", resp, err);
     }
   };
 }
@@ -804,7 +629,8 @@ export function createResponsesCompactHandler(
 
           const codexCompactUsage = {
             inputTokens: usage?.input_tokens || streamUsage?.inputTokens || 0,
-            outputTokens: usage?.output_tokens || streamUsage?.outputTokens || 0,
+            outputTokens:
+              usage?.output_tokens || streamUsage?.outputTokens || 0,
             cacheCreationInputTokens: 0,
             cacheReadInputTokens:
               usage?.input_tokens_details?.cached_tokens ||
@@ -824,8 +650,7 @@ export function createResponsesCompactHandler(
         errorAdapter: openaiErrorBody,
       });
     } catch (err: any) {
-      console.error("Responses compact error:", err.message);
-      internalError(resp);
+      handlerError("Responses compact", resp, err);
     }
   };
 }
