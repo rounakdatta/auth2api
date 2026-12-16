@@ -62,6 +62,13 @@ export interface Config {
   stats: StatsConfig;
   debug: DebugMode;
   /**
+   * Names of your own that several providers can answer, each listing one
+   * model per provider. Requests for the name are balanced over all those
+   * providers' accounts together. Default none: a model is then only ever
+   * answered by its own provider.
+   */
+  "model-groups"?: Record<string, string[]>;
+  /**
    * Guard /admin with the api-keys list. Default true, which is the only safe
    * default for a process reachable on a network.
    *

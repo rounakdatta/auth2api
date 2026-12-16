@@ -445,6 +445,122 @@ test("performRefresh: RefreshTokenExhaustedError → terminal cooldown + clear m
   }
 });
 
+test("a refreshed account keeps its name, whatever address the provider returns", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "auth2api-"));
+  try {
+    const token = (accessToken: string, email: string): TokenData => ({
+      accessToken,
+      refreshToken: accessToken,
+      email,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      accountUuid: "u",
+      provider: "codex",
+    });
+    const manager = new AccountManager(tmpDir, {
+      provider: "codex",
+      refresh: async () => token("new", "someone@example.com"),
+    });
+    manager.addAccount(token("old", "chatgpt"));
+    assert.equal(await manager.refreshAccount("chatgpt"), true);
+    // One file, with the new token: a second one would bring the used-up
+    // refresh token back at the next start.
+    const saved = loadAllTokens(tmpDir, "codex");
+    assert.deepEqual(
+      saved.map((t) => [t.email, t.refreshToken]),
+      [["chatgpt", "new"]],
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("a refreshed token is kept though the disk will not take it, and saved once it does", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "auth2api-"));
+  try {
+    const token = (name: string): TokenData => ({
+      accessToken: name,
+      refreshToken: name,
+      email: "chatgpt",
+      expiresAt: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+      accountUuid: "u",
+      provider: "codex",
+    });
+    const asked: string[] = [];
+    const manager = new AccountManager(tmpDir, {
+      provider: "codex",
+      refresh: async (refreshToken) => {
+        asked.push(refreshToken);
+        return token(`${refreshToken}+`);
+      },
+    });
+    manager.addAccount(token("old"));
+    const obstacle = path.join(tmpDir, "codex-chatgpt.json.tmp");
+    fs.mkdirSync(obstacle);
+
+    const log = console.error;
+    console.error = () => {};
+    assert.equal(await manager.refreshAccount("chatgpt"), true);
+    console.error = log;
+    const account = manager.getNextAccount().account;
+    assert.equal(account?.token.accessToken, "old+", "in use all the same");
+    const onDisk = () => loadAllTokens(tmpDir, "codex")[0].refreshToken;
+    assert.equal(onDisk(), "old", "and the old file is whole");
+
+    fs.rmdirSync(obstacle);
+    await (manager as any).refreshAll();
+    assert.equal(onDisk(), "old+");
+    assert.deepEqual(asked, ["old"], "saving it again asks nobody");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("a reload keeps a renewal the disk would not take, unless a login came since", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "auth2api-"));
+  const log = console.error;
+  console.error = () => {};
+  try {
+    const token = (name: string, lastRefreshAt: string): TokenData => ({
+      accessToken: name,
+      refreshToken: name,
+      email: "chatgpt",
+      expiresAt: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+      accountUuid: "u",
+      provider: "codex",
+      lastRefreshAt,
+    });
+    const manager = new AccountManager(tmpDir, {
+      provider: "codex",
+      refresh: async (used) => token(`${used}+`, "set by the manager"),
+    });
+    const inUse = () => manager.getNextAccount().account?.token.accessToken;
+    const file = path.join(tmpDir, "codex-chatgpt.json");
+    const onDisk = () => loadAllTokens(tmpDir, "codex")[0].refreshToken;
+
+    const before = new Date(Date.now() - 60_000).toISOString();
+    manager.addAccount(token("old", before));
+    const obstacle = `${file}.tmp`;
+    fs.mkdirSync(obstacle);
+    await manager.refreshAccount("chatgpt");
+    await manager.reload();
+    assert.equal(inUse(), "old+", "not the login the renewal used up");
+    fs.rmdirSync(obstacle);
+    await manager.reload();
+    assert.deepEqual([inUse(), onDisk()], ["old+", "old+"], "and saved");
+
+    fs.mkdirSync(obstacle);
+    await manager.refreshAccount("chatgpt");
+    fs.rmdirSync(obstacle);
+    saveToken(tmpDir, token("new", new Date(Date.now() + 1000).toISOString()));
+    await manager.reload();
+    await (manager as any).refreshAll();
+    assert.deepEqual([inUse(), onDisk()], ["new", "new"], "a later login wins");
+  } finally {
+    console.error = log;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 // ══════════════════════════════════════════════════
 // Q1 — per-provider refresh policy
 // ══════════════════════════════════════════════════
@@ -689,6 +805,45 @@ test("normalizeCodexResponsesBody preserves explicit values", () => {
   assert.equal(out.instructions, "custom prompt");
 });
 
+test("normalizeCodexResponsesBody leaves out what ChatGPT refuses of the public API", () => {
+  const out = normalizeCodexResponsesBody({
+    model: "gpt-6.2-sol",
+    input: "hi",
+    temperature: 0.2,
+    top_p: 0.9,
+    user: "u",
+    metadata: { a: "b" },
+    safety_identifier: "s",
+    prompt_cache_retention: "24h",
+    truncation: "auto",
+    service_tier: "auto",
+    max_output_tokens: 100,
+    previous_response_id: "resp_1",
+  });
+  assert.deepEqual(out, {
+    model: "gpt-6.2-sol",
+    input: [{ role: "user", content: "hi" }],
+    max_output_tokens: 100,
+    // It keeps no conversations: the client has to hear that, not lose one.
+    previous_response_id: "resp_1",
+    stream: true,
+    store: false,
+    instructions: "",
+  });
+  const tier = (service_tier: string) =>
+    normalizeCodexResponsesBody({ input: [], service_tier }).service_tier;
+  assert.equal(tier("flex"), undefined);
+  assert.equal(tier("priority"), "priority");
+});
+
+test("normalizeCodexResponsesBody keeps ChatGPT's own reasoning, not another vendor's", () => {
+  const own = { type: "reasoning", id: "rs_1", encrypted_content: "x" };
+  const others = { type: "reasoning", id: "rs_2", summary: [] };
+  const hi = { role: "user", content: "hi" };
+  const { input } = normalizeCodexResponsesBody({ input: [hi, own, others] });
+  assert.deepEqual(input, [hi, own]);
+});
+
 test("normalizeCodexResponsesBody handles empty/non-object input safely", () => {
   assert.equal(normalizeCodexResponsesBody(null), null);
   assert.equal(normalizeCodexResponsesBody(undefined), undefined);
@@ -732,7 +887,7 @@ test("normalizeCodexCompactBody keeps compact schema and drops request-scoped fi
 // codex-api buildHeaders — protocol-required + parity headers
 // ══════════════════════════════════════════════════
 
-import { __buildCodexHeaders } from "../src/upstream/codex-api";
+import { buildCodexHeaders } from "../src/upstream/codex-api";
 import type { Config } from "../src/config";
 import type { AvailableAccount } from "../src/accounts/manager";
 
@@ -777,7 +932,7 @@ function makeAvailableAccount(): AvailableAccount {
 }
 
 test("codex headers include `version` (parity with official CLI provider header)", () => {
-  const headers = __buildCodexHeaders(
+  const headers = buildCodexHeaders(
     makeAvailableAccount(),
     /*stream*/ true,
     makeCodexConfig({ "cli-version": "0.41.0" }),
@@ -790,7 +945,7 @@ test("codex headers include `version` (parity with official CLI provider header)
 });
 
 test("codex headers include the always-protocol-required set", () => {
-  const headers = __buildCodexHeaders(
+  const headers = buildCodexHeaders(
     makeAvailableAccount(),
     /*stream*/ true,
     makeCodexConfig(),
@@ -808,7 +963,7 @@ test("codex headers omit OpenAI-Beta unless configured, omit Account-ID if missi
   // No openai-beta in config, no chatgptAccountId on the account.
   const acct = makeAvailableAccount();
   acct.chatgptAccountId = undefined;
-  const headers = __buildCodexHeaders(
+  const headers = buildCodexHeaders(
     acct,
     /*stream*/ false,
     makeCodexConfig(),

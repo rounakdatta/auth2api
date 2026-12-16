@@ -10,14 +10,13 @@ import {
   responsesSSEToAnthropic,
   makeResponsesToChatState,
   makeResponsesToAnthropicState,
-  drainCodexResponsesSse,
 } from "../src/upstream/responses-translator";
 import { readSseEvents } from "../src/upstream/streaming";
 
 /**
  * Build a `Response` whose body is a `ReadableStream` that yields each
  * supplied byte chunk in order. This lets us simulate exactly how the
- * upstream chunks arrive — important for the drain tests below where
+ * upstream chunks arrive — important for the reader tests below where
  * the bug only manifests when the final chunk lands without a
  * trailing `\n`.
  */
@@ -53,7 +52,20 @@ test("chatToResponsesRequest: lifts system messages to instructions", () => {
   assert.equal(out.input[0].role, "user");
   assert.equal(out.input[0].content, "hi");
   assert.equal(out.temperature, 0.5);
-  assert.equal(out.max_output_tokens, 100);
+  // Reasoning counts towards the limit, and nobody asked for it: room for it.
+  assert.equal(out.max_output_tokens, 100 + 16384);
+});
+
+test("chatToResponsesRequest: a limit set along with an effort stands as given", () => {
+  const ask = (fields: object) =>
+    chatToResponsesRequest({
+      model: "gpt-6.2-sol",
+      messages: [{ role: "user", content: "hi" }],
+      ...fields,
+    }).max_output_tokens;
+  assert.equal(ask({ max_tokens: 100, reasoning_effort: "low" }), 100);
+  assert.equal(ask({ max_tokens: 5, reasoning_effort: "low" }), 16, "the least");
+  assert.equal(ask({}), undefined);
 });
 
 test("chatToResponsesRequest: converts assistant tool_calls to function_call items", () => {
@@ -623,97 +635,6 @@ test("readSseEvents: tolerates unparseable JSON by yielding data:null", async ()
   assert.deepEqual(events[1], { event: "b", data: { y: 2 } });
 });
 
-// ───────────────── drainCodexResponsesSse ─────────────────
-
-test("drainCodexResponsesSse: captures completed response verbatim", async () => {
-  const completed = {
-    id: "resp_x",
-    object: "response",
-    status: "completed",
-    output: [{ type: "message", content: [{ type: "output_text", text: "hi" }] }],
-    usage: { input_tokens: 3, output_tokens: 1 },
-  };
-  const resp = makeStreamingResponse([
-    'event: response.created\ndata: {"response":{"id":"resp_x"}}\n\n',
-    'event: response.output_text.delta\ndata: {"delta":"h"}\n\n',
-    'event: response.output_text.delta\ndata: {"delta":"i"}\n\n',
-    `event: response.completed\ndata: ${JSON.stringify({ response: completed })}\n\n`,
-  ]);
-  const drained = await drainCodexResponsesSse(resp);
-  assert.equal(drained.textOut, "hi");
-  assert.equal(drained.completedResponse?.id, "resp_x");
-  assert.deepEqual(drained.usage, { input_tokens: 3, output_tokens: 1 });
-  assert.equal(drained.upstreamError, null);
-  assert.equal(drained.status, "completed");
-});
-
-test("drainCodexResponsesSse: captures the final response.completed even without trailing newline", async () => {
-  // This is the exact regression the shared drain helper was added to
-  // prevent: a small upstream where the very last `data:` line has no
-  // terminator before connection close. The previous loops would drop
-  // the completed event, leaving the chat/messages aggregators with
-  // textOut/usage but no completedResponse.
-  const completed = {
-    id: "resp_short",
-    status: "completed",
-    output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
-    usage: { input_tokens: 1, output_tokens: 1 },
-  };
-  const resp = makeStreamingResponse([
-    'event: response.output_text.delta\ndata: {"delta":"ok"}\n\n',
-    `event: response.completed\ndata: ${JSON.stringify({ response: completed })}`,
-  ]);
-  const drained = await drainCodexResponsesSse(resp);
-  assert.equal(drained.textOut, "ok");
-  assert.equal(drained.completedResponse?.id, "resp_short");
-  assert.equal(drained.completedResponse?.status, "completed");
-});
-
-test("drainCodexResponsesSse: aggregates reasoning and tool-call deltas", async () => {
-  const resp = makeStreamingResponse([
-    'event: response.reasoning_summary_text.delta\ndata: {"delta":"think "}\n\n',
-    'event: response.reasoning_summary_text.delta\ndata: {"delta":"more"}\n\n',
-    'event: response.output_item.added\ndata: {"item":{"type":"function_call","call_id":"c1","name":"do_thing"}}\n\n',
-    'event: response.function_call_arguments.delta\ndata: {"item_id":"c1","delta":"{\\"a\\":"}\n\n',
-    'event: response.function_call_arguments.delta\ndata: {"item_id":"c1","delta":"1}"}\n\n',
-    'event: response.completed\ndata: {"response":{"status":"completed"}}\n\n',
-  ]);
-  const drained = await drainCodexResponsesSse(resp);
-  assert.equal(drained.reasoningOut, "think more");
-  const tc = drained.toolCalls.get("c1");
-  assert.ok(tc);
-  assert.equal(tc!.name, "do_thing");
-  assert.equal(tc!.args, '{"a":1}');
-});
-
-test("drainCodexResponsesSse: tool-call args resolve when item_id differs from call_id (real codex shape)", async () => {
-  // Real codex sends `output_item.added` with both an internal
-  // `fc_…` (`item.id`) and the public `call_…` (`item.call_id`).
-  // Subsequent argument deltas reference the item by `item_id` =
-  // `item.id`. Before the dual-keying fix the drain helper would
-  // index toolCalls by `call_id` and fail to find the entry on
-  // every delta — so chat / messages non-stream aggregation
-  // returned tool_calls with empty `arguments`.
-  const resp = makeStreamingResponse([
-    'event: response.output_item.added\ndata: {"item":{"id":"fc_abc","call_id":"call_xyz","type":"function_call","name":"get_weather"}}\n\n',
-    'event: response.function_call_arguments.delta\ndata: {"item_id":"fc_abc","delta":"{\\"city\\":\\""}\n\n',
-    'event: response.function_call_arguments.delta\ndata: {"item_id":"fc_abc","delta":"Tokyo\\"}"}\n\n',
-    'event: response.output_item.done\ndata: {"item":{"id":"fc_abc","call_id":"call_xyz","type":"function_call","name":"get_weather","arguments":"{\\"city\\":\\"Tokyo\\"}"}}\n\n',
-    'event: response.completed\ndata: {"response":{"status":"completed"}}\n\n',
-  ]);
-  const drained = await drainCodexResponsesSse(resp);
-  // toolCalls is keyed by the public call_id only.
-  assert.equal(drained.toolCalls.size, 1);
-  const tc = drained.toolCalls.get("call_xyz");
-  assert.ok(tc, "tool call should be registered under call_xyz");
-  assert.equal(tc!.name, "get_weather");
-  assert.equal(tc!.args, '{"city":"Tokyo"}');
-  // outputItems carries the complete done items for the
-  // /v1/responses non-stream path.
-  assert.equal(drained.outputItems.length, 1);
-  assert.equal(drained.outputItems[0].arguments, '{"city":"Tokyo"}');
-});
-
 test("responsesSSEToAnthropic: a single tool block emits exactly one content_block_stop even with split fc_/call_ ids", () => {
   // Regression cover: an earlier dual-keyed map iteration would
   // emit `content_block_stop` twice for a single tool call when
@@ -754,11 +675,500 @@ test("responsesSSEToAnthropic: a single tool block emits exactly one content_blo
   assert.equal(stops?.length, 1, `expected exactly one content_block_stop for the tool block, saw ${stops?.length}`);
 });
 
-test("drainCodexResponsesSse: surfaces response.failed errors", async () => {
-  const resp = makeStreamingResponse([
-    'event: response.failed\ndata: {"response":{"error":{"message":"boom"}}}\n\n',
+// ───────────────── what the Responses API says its own way ─────────────────
+
+import { UnsupportedRequest } from "../src/upstream/unsupported";
+
+const PNG = "data:image/png;base64,iVBOR";
+const PDF = "data:application/pdf;base64,JVBER";
+const chatAsk = (fields: object) =>
+  chatToResponsesRequest({
+    model: "gpt-6.2-sol",
+    messages: [{ role: "user", content: "hi" }],
+    ...fields,
+  });
+const anthropicAsk = (fields: object) =>
+  anthropicToResponsesRequest({
+    model: "gpt-6.2-sol",
+    max_tokens: 100,
+    messages: [{ role: "user", content: "hi" }],
+    ...fields,
+  });
+
+test("chat: tools stay as loose as the client wrote them, and a choice goes flat", () => {
+  const parameters = {
+    type: "object",
+    properties: { city: { type: "string" }, unit: { type: "string" } },
+    required: ["city"],
+  };
+  const out = chatAsk({
+    tools: [{ type: "function", function: { name: "weather", parameters } }],
+    tool_choice: { type: "function", function: { name: "weather" } },
+    parallel_tool_calls: false,
+  });
+  assert.equal(out.tools[0].strict, false, "unit stays optional");
+  assert.deepEqual(out.tools[0].parameters, parameters);
+  assert.deepEqual(out.tool_choice, { type: "function", name: "weather" });
+  assert.equal(out.parallel_tool_calls, false);
+  assert.equal(chatAsk({ tool_choice: "required" }).tool_choice, "required");
+});
+
+test("chat: images and files come along, in messages and in tool results", () => {
+  const image = { type: "image_url", image_url: { url: PNG, detail: "low" } };
+  const file = { type: "file", file: { filename: "a.pdf", file_data: PDF } };
+  const out = chatAsk({
+    messages: [
+      { role: "user", content: [{ type: "text", text: "see" }, image, file] },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "c1", type: "function", function: { name: "shot", arguments: "" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "c1", content: [image] },
+    ],
+  });
+  const inputImage = { type: "input_image", image_url: PNG, detail: "low" };
+  assert.deepEqual(out.input[0].content, [
+    { type: "input_text", text: "see" },
+    inputImage,
+    { type: "input_file", filename: "a.pdf", file_data: PDF },
   ]);
-  const drained = await drainCodexResponsesSse(resp);
-  assert.equal(drained.upstreamError, "boom");
-  assert.equal(drained.completedResponse, null);
+  assert.equal(out.input[1].arguments, "{}");
+  assert.deepEqual(out.input[2].output, [inputImage]);
+});
+
+test("messages: tool choices, strictness and structured output", () => {
+  const tool = { name: "f", input_schema: { type: "object" } };
+  const choose = (tool_choice: object) =>
+    anthropicAsk({ tools: [tool], tool_choice });
+  assert.equal(choose({ type: "auto" }).tool_choice, "auto");
+  assert.equal(choose({ type: "any" }).tool_choice, "required");
+  assert.equal(choose({ type: "none" }).tool_choice, "none");
+  const one = choose({
+    type: "tool",
+    name: "f",
+    disable_parallel_tool_use: true,
+  });
+  assert.deepEqual(one.tool_choice, { type: "function", name: "f" });
+  assert.equal(one.parallel_tool_calls, false);
+  assert.equal(one.tools[0].strict, false);
+
+  const schema = { type: "object", additionalProperties: false };
+  const out = anthropicAsk({
+    output_config: { format: { type: "json_schema", schema } },
+  });
+  assert.deepEqual(out.text.format, {
+    type: "json_schema",
+    name: "output",
+    schema,
+    strict: true,
+  });
+});
+
+test("messages: strict only where OpenAI takes the schema as it is", () => {
+  const object = (properties: object, fields: object = {}) => ({
+    type: "object",
+    properties,
+    required: Object.keys(properties),
+    additionalProperties: false,
+    ...fields,
+  });
+  const city = { type: "string" };
+  const cases: [object, boolean][] = [
+    [object({ city }), true],
+    [object({ city, type: { type: "string" } }), true],
+    [object({ stops: { type: "array", items: object({ city }) } }), true],
+    // Anthropic allows all of these.
+    [object({ city, note: city }, { required: ["city"] }), false],
+    [object({ city }, { required: undefined }), false],
+    [object({ city }, { additionalProperties: undefined }), false],
+    [object({ city }, { type: undefined, required: [] }), false],
+    [object({ at: object({ city }, { required: [] }) }), false],
+    [
+      object({
+        at: { anyOf: [{ type: "null" }, { type: ["object"], properties: {} }] },
+      }),
+      false,
+    ],
+  ];
+  for (const [schema, strict] of cases) {
+    const { text, tools } = anthropicAsk({
+      output_config: { format: { type: "json_schema", schema } },
+      tools: [{ name: "f", input_schema: schema, strict: true }],
+    });
+    assert.equal(text.format.strict, strict, JSON.stringify(schema));
+    assert.equal(tools[0].strict, strict);
+  }
+});
+
+test("messages: effort as asked for, and room to think when it was not", () => {
+  const ask = (fields: object) => {
+    const { reasoning, max_output_tokens } = anthropicAsk(fields);
+    return [reasoning?.effort, max_output_tokens];
+  };
+  assert.deepEqual(ask({}), [undefined, 100 + 16384]);
+  assert.deepEqual(ask({ output_config: { effort: "max" } }), ["max", 100]);
+  assert.deepEqual(ask({ thinking: { type: "adaptive" } }), [
+    undefined,
+    100 + 16384,
+  ]);
+  assert.deepEqual(ask({ thinking: { type: "disabled" } }), ["none", 100]);
+  assert.deepEqual(
+    ask({ thinking: { type: "enabled", budget_tokens: 30000 } }),
+    ["high", 100],
+  );
+});
+
+test("messages: images, documents and what a tool returned", () => {
+  const b64 = (type: string, media_type: string, data: string) => ({
+    type,
+    source: { type: "base64", media_type, data },
+  });
+  const out = anthropicAsk({
+    messages: [
+      {
+        role: "user",
+        content: [
+          b64("image", "image/png", "iVBOR"),
+          { type: "image", source: { type: "url", url: "https://x.test/a.png" } },
+          { ...b64("document", "application/pdf", "JVBER"), title: "a.pdf" },
+          { type: "document", source: { type: "url", url: "https://x.test/b.pdf" } },
+          { type: "document", source: { type: "text", data: "plain" } },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "hm", signature: "s" },
+          { type: "text", text: "Looking." },
+          { type: "tool_use", id: "t1", name: "shot", input: {} },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [{ type: "text", text: "ok" }, b64("image", "image/png", "iVBOR")],
+          },
+          { type: "text", text: "and now?" },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(out.input, [
+    {
+      role: "user",
+      content: [
+        { type: "input_image", image_url: PNG },
+        { type: "input_image", image_url: "https://x.test/a.png" },
+        { type: "input_file", filename: "a.pdf", file_data: PDF },
+        { type: "input_file", file_url: "https://x.test/b.pdf" },
+        { type: "input_text", text: "plain" },
+      ],
+    },
+    { role: "assistant", content: [{ type: "output_text", text: "Looking." }] },
+    { type: "function_call", call_id: "t1", name: "shot", arguments: "{}" },
+    {
+      type: "function_call_output",
+      call_id: "t1",
+      output: [
+        { type: "input_text", text: "ok" },
+        { type: "input_image", image_url: PNG },
+      ],
+    },
+    { role: "user", content: [{ type: "input_text", text: "and now?" }] },
+  ]);
+});
+
+test("messages: what is known of a document or a search result comes along", () => {
+  const source = { type: "text", data: "The sky is green." };
+  const url = { type: "url", url: "https://x.test/b.pdf" };
+  const pdf = { type: "base64", media_type: "application/pdf", data: "JVBER" };
+  const about = { title: "a.pdf", context: "From 1850." };
+  const { input } = anthropicAsk({
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "document", source, ...about },
+          { type: "document", source: url, ...about },
+          { type: "document", source: pdf, ...about },
+          {
+            type: "search_result",
+            source: "https://x.test/sky",
+            title: "Sky",
+            content: [{ type: "text", text: "It is " }, { type: "text", text: "blue." }],
+            citations: { enabled: false },
+          },
+        ],
+      },
+    ],
+  });
+  const said = (text: string) => ({ type: "input_text", text });
+  assert.deepEqual(input[0].content, [
+    said("a.pdf\nFrom 1850.\nThe sky is green."),
+    said("a.pdf\nFrom 1850."),
+    { type: "input_file", file_url: "https://x.test/b.pdf" },
+    said("From 1850."),
+    { type: "input_file", filename: "a.pdf", file_data: PDF },
+    said("Sky\nhttps://x.test/sky\nIt is \nblue."),
+  ]);
+});
+
+test("messages: a tool that failed says so", () => {
+  const output = (content: unknown) =>
+    anthropicAsk({
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "t1", is_error: true, content },
+          ],
+        },
+      ],
+    }).input[0].output;
+  assert.equal(output("exit code 1"), "Error: exit code 1");
+  assert.equal(output(undefined), "Error: ");
+  assert.deepEqual(output([{ type: "text", text: "exit code 1" }]), [
+    { type: "input_text", text: "Error: " },
+    { type: "input_text", text: "exit code 1" },
+  ]);
+});
+
+test("messages: of a turn Claude took, its reasoning and its vendor's tools stay behind", () => {
+  const { input } = anthropicAsk({
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "redacted_thinking", data: "x" },
+          { type: "server_tool_use", id: "s1", name: "web_search", input: {} },
+          { type: "web_search_tool_result", tool_use_id: "s1", content: [] },
+          { type: "mcp_tool_use", id: "m1", name: "f", input: {} },
+          { type: "mcp_tool_result", tool_use_id: "m1", content: [] },
+          { type: "text", text: "It is 25.11.", citations: [{ url: "u" }] },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(input, [
+    {
+      role: "assistant",
+      content: [{ type: "output_text", text: "It is 25.11." }],
+    },
+  ]);
+});
+
+test("messages: Claude's web search is OpenAI's, its other tools are nobody else's", () => {
+  const search = {
+    type: "web_search_20250305",
+    name: "web_search",
+    allowed_domains: ["nixos.org"],
+  };
+  assert.deepEqual(anthropicAsk({ tools: [search] }).tools, [
+    { type: "web_search", filters: { allowed_domains: ["nixos.org"] } },
+  ]);
+  for (const type of ["bash_20250124", "text_editor_20250728", "web_fetch_20250910"]) {
+    assert.throws(
+      () => anthropicAsk({ tools: [{ type, name: "x" }] }),
+      UnsupportedRequest,
+    );
+  }
+});
+
+test("what the Responses API has no way to say is refused, not dropped", () => {
+  const asks = (part: object) => ({
+    messages: [{ role: "user", content: [part] }],
+  });
+  const summary = { type: "compaction", content: "What was said so far." };
+  const source = { type: "text", data: "The sky is blue." };
+  for (const ask of [
+    () => chatAsk({ stop: ["END"] }),
+    () => chatAsk(asks({ type: "file", file: { file_id: "file-1" } })),
+    () => chatAsk(asks({ type: "input_audio", input_audio: { data: "A" } })),
+    () => anthropicAsk({ stop_sequences: ["END"] }),
+    () =>
+      anthropicAsk(
+        asks({ type: "image", source: { type: "file", file_id: "f" } }),
+      ),
+    () => anthropicAsk(asks(summary)),
+    () =>
+      anthropicAsk(
+        asks({ type: "document", source, citations: { enabled: true } }),
+      ),
+  ]) {
+    assert.throws(ask, UnsupportedRequest);
+  }
+  assert.doesNotThrow(() => chatAsk({ stop: null }));
+  assert.doesNotThrow(() => anthropicAsk({ stop_sequences: [] }));
+});
+
+// ───────────────── replies of several parts ─────────────────
+
+const said = (text: string) => ({
+  type: "message",
+  content: [{ type: "output_text", text }],
+});
+const USAGE = {
+  input_tokens: 1000,
+  input_tokens_details: { cached_tokens: 900 },
+  output_tokens: 50,
+  output_tokens_details: { reasoning_tokens: 30 },
+};
+
+test("a refusal comes through in each API's own way", () => {
+  const no = "I can't help with that.";
+  const reply = {
+    output: [{ type: "message", content: [{ type: "refusal", refusal: no }] }],
+  };
+  const [{ message, finish_reason }] = responsesToChatCompletion(
+    reply,
+    "m",
+  ).choices;
+  assert.deepEqual(message, { role: "assistant", content: null, refusal: no });
+  assert.equal(finish_reason, "stop");
+  const { content, stop_reason } = responsesToAnthropicMessage(reply, "m");
+  assert.deepEqual(content, [{ type: "text", text: no }]);
+  assert.equal(stop_reason, "refusal");
+
+  // The same, streamed.
+  const events: [string, object][] = [
+    ["response.refusal.delta", { delta: "I can't " }],
+    ["response.refusal.delta", { delta: "help with that." }],
+    ["response.completed", { response: {} }],
+  ];
+  const chat = makeResponsesToChatState("m", false);
+  const deltas = events
+    .flatMap(([event, data]) => responsesSSEToChat(event, data, chat))
+    .filter((chunk) => chunk.startsWith("data: {"))
+    .map((chunk) => JSON.parse(chunk.slice(6)).choices[0]);
+  assert.equal(deltas.map((c) => c.delta.refusal ?? "").join(""), no);
+  assert.equal(deltas.map((c) => c.delta.content ?? "").join(""), "");
+  assert.equal(deltas[deltas.length - 1].finish_reason, "stop");
+
+  const claude = makeResponsesToAnthropicState("m");
+  const said = events
+    .flatMap(([event, data]) => responsesSSEToAnthropic(event, data, claude))
+    .map((chunk) => JSON.parse(chunk.split("data: ")[1]));
+  assert.equal(said.map((e) => e.delta?.text ?? "").join(""), no);
+  const end = said.find((e) => e.type === "message_delta");
+  assert.equal(end.delta.stop_reason, "refusal");
+});
+
+test("a refusal in the conversation so far is what the assistant said", () => {
+  const no = "I can't help with that.";
+  const said = { type: "output_text", text: no };
+  const history = (message: object) =>
+    chatAsk({ messages: [{ role: "assistant", ...message }] }).input;
+  assert.deepEqual(history({ content: null, refusal: no }), [
+    { role: "assistant", content: no },
+  ]);
+  assert.deepEqual(history({ content: [{ type: "refusal", refusal: no }] }), [
+    { role: "assistant", content: [said] },
+  ]);
+});
+
+test("two messages in one reply do not run into each other in chat", () => {
+  const reply = { output: [said("I'll look."), said("It is 24.")] };
+  const whole = responsesToChatCompletion(reply, "m").choices[0].message;
+  assert.equal(whole.content, "I'll look.\n\nIt is 24.");
+
+  const state = makeResponsesToChatState("m");
+  const streamed = reply.output
+    .flatMap((item) => [
+      ...responsesSSEToChat("response.output_item.added", { item }, state),
+      ...responsesSSEToChat(
+        "response.output_text.delta",
+        { delta: item.content[0].text },
+        state,
+      ),
+    ])
+    .map((chunk) => JSON.parse(chunk.slice(6)).choices[0].delta.content)
+    .join("");
+  assert.equal(streamed, whole.content);
+});
+
+test("usage in each API's own terms: cached input is part of it, or beside it", () => {
+  const chat = responsesToChatCompletion({ output: [], usage: USAGE }, "m");
+  assert.deepEqual(chat.usage, {
+    prompt_tokens: 1000,
+    completion_tokens: 50,
+    total_tokens: 1050,
+    prompt_tokens_details: { cached_tokens: 900 },
+    completion_tokens_details: { reasoning_tokens: 30 },
+  });
+  const message = responsesToAnthropicMessage({ output: [], usage: USAGE }, "m");
+  assert.deepEqual(message.usage, {
+    input_tokens: 100,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 900,
+    output_tokens: 50,
+  });
+});
+
+test("a chat stream ends with its finish reason, then its usage, then [DONE]", () => {
+  const response = {
+    status: "incomplete",
+    incomplete_details: { reason: "max_output_tokens" },
+    usage: USAGE,
+  };
+  const end = (includeUsage: boolean) =>
+    responsesSSEToChat(
+      "response.incomplete",
+      { response },
+      makeResponsesToChatState("m", includeUsage),
+    );
+  const [, finish, usage, done] = end(true);
+  assert.equal(JSON.parse(finish.slice(6)).choices[0].finish_reason, "length");
+  assert.deepEqual(JSON.parse(usage.slice(6)).choices, []);
+  assert.equal(JSON.parse(usage.slice(6)).usage.total_tokens, 1050);
+  assert.equal(done, "data: [DONE]\n\n");
+  assert.equal(end(false).length, 3);
+});
+
+test("an Anthropic stream closes each block before the next opens, and says why it ended", () => {
+  const state = makeResponsesToAnthropicState("m");
+  const call = { id: "fc_1", call_id: "c1", type: "function_call", name: "f" };
+  const out = [
+    ["response.created", {}],
+    ["response.output_item.added", { item: said("") }],
+    ["response.output_text.delta", { delta: "I'll look." }],
+    ["response.output_item.done", { item: said("I'll look.") }],
+    ["response.output_item.added", { item: call }],
+    ["response.function_call_arguments.delta", { item_id: "fc_1", delta: "{}" }],
+    ["response.output_item.done", { item: call }],
+    ["response.output_item.added", { item: said("") }],
+    ["response.output_text.delta", { delta: "Cut" }],
+    [
+      "response.incomplete",
+      { response: { status: "incomplete", usage: USAGE } },
+    ],
+  ].flatMap(([event, data]) =>
+    responsesSSEToAnthropic(event as string, data, state),
+  );
+  const told = out.map((chunk) => {
+    const data = JSON.parse(chunk.split("data: ")[1]);
+    return data.index === undefined ? data.type : `${data.type} ${data.index}`;
+  });
+  assert.deepEqual(told, [
+    "message_start",
+    "content_block_start 0",
+    "content_block_delta 0",
+    "content_block_stop 0",
+    "content_block_start 1",
+    "content_block_delta 1",
+    "content_block_stop 1",
+    "content_block_start 2",
+    "content_block_delta 2",
+    "content_block_stop 2",
+    "message_delta",
+    "message_stop",
+  ]);
+  const end = JSON.parse(out[out.length - 2].split("data: ")[1]);
+  assert.equal(end.delta.stop_reason, "max_tokens");
+  assert.equal(end.usage.cache_read_input_tokens, 900);
 });

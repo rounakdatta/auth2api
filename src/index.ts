@@ -149,7 +149,7 @@ async function startServer(): Promise<void> {
   const config = loadConfig(configPath);
   const authDir = resolveAuthDir(config["auth-dir"]);
 
-  const registry = buildRegistry(authDir);
+  const registry = buildRegistry(authDir, config["model-groups"]);
   for (const p of registry.all()) p.manager.load();
 
   const totalAccounts = registry

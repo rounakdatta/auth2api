@@ -1,20 +1,25 @@
 import { AccountManager } from "../accounts/manager";
+import { Config } from "../config";
+import { buildCodexHeaders, DEFAULT_CLI_VERSION } from "./codex-api";
 
 const BASE_URL = "https://chatgpt.com/backend-api";
 const MODELS_PATH = "/codex/models";
 const CACHE_TTL_MS = 5 * 60 * 1000; // matches codex-rs/models-manager DEFAULT_MODEL_CACHE_TTL
-const CLIENT_VERSION = "auth2api/1.0.0";
 
 // Static fallback used when no account is loaded or the upstream /codex/models
-// call fails. User-confirmed list of models currently accepted by the
-// ChatGPT-account codex backend; kept private since the upstream proxy is the
-// authoritative source — this list only papers over startup and outages.
+// call fails: what a ChatGPT Team account was served in December 2026. Kept
+// private since the upstream is the authoritative source — this list only
+// papers over startup and outages.
 const FALLBACK_MODELS = [
-  "gpt-5.5",
-  "gpt-5.4",
-  "gpt-5.4-mini",
-  "gpt-5.3-codex",
-  "gpt-5.2",
+  "gpt-6.3-astra",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
+  "gpt-6.1-terra",
+  "gpt-6.1-sol",
+  "gpt-6-astra",
+  "gpt-6-sol",
+  "gpt-6-luna",
+  "gpt-5.6-luna",
 ];
 
 interface UpstreamModel {
@@ -37,20 +42,17 @@ let cache: CacheEntry | null = null;
 
 async function fetchUpstream(
   manager: AccountManager,
+  config: Config,
 ): Promise<{ models: UpstreamModel[]; etag: string | null } | null> {
   const result = manager.getNextAccount();
   if (!result.account) return null;
   const account = result.account;
 
-  const url = `${BASE_URL}${MODELS_PATH}?client_version=${encodeURIComponent(CLIENT_VERSION)}`;
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${account.token.accessToken}`,
-    Accept: "application/json",
-    "User-Agent": `auth2api/1.0.0`,
-  };
-  if (account.chatgptAccountId) {
-    headers["ChatGPT-Account-ID"] = account.chatgptAccountId;
-  }
+  // The backend lists the models this client version can use. It takes a
+  // bare version only: "auth2api/1.0.0" is a 400.
+  const version = config.cloaking.codex?.["cli-version"] || DEFAULT_CLI_VERSION;
+  const url = `${BASE_URL}${MODELS_PATH}?client_version=${encodeURIComponent(version)}`;
+  const headers = buildCodexHeaders(account, false, config);
   if (cache?.etag) {
     headers["If-None-Match"] = cache.etag;
   }
@@ -96,18 +98,21 @@ async function fetchUpstream(
     return null;
   }
   const etag = resp.headers.get("etag");
-  return { models: parsed.models, etag };
+  // "hide" marks the ones Codex uses itself (its auto-review model, say).
+  const models = parsed.models.filter((m) => m.visibility !== "hide");
+  return { models, etag };
 }
 
 export async function listCodexModels(
   manager: AccountManager,
+  config: Config,
 ): Promise<Array<{ id: string; owned_by: string }>> {
   // Cache hit within TTL — return immediately.
   if (cache && Date.now() - cache.fetchedAt < CACHE_TTL_MS) {
     return cache.models.map((m) => ({ id: m.slug, owned_by: "openai" }));
   }
 
-  const fresh = await fetchUpstream(manager);
+  const fresh = await fetchUpstream(manager, config);
   if (fresh) {
     cache = {
       fetchedAt: Date.now(),

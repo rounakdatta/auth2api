@@ -25,6 +25,9 @@ const ANTHROPIC_OAUTH: ProviderOAuthInfo = {
 const MODEL_RE = /^(?:claude-|anthropic\.claude-|bedrock\/anthropic\.claude-)/i;
 
 const ADVERTISED_MODELS = [
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "claude-haiku-5-5",
   "claude-sonnet-5",
   "claude-fable-5",
   "claude-mythos-preview",
@@ -74,6 +77,7 @@ export function buildAnthropicProvider(authDir: string): Provider {
     callMessages: (opts: UpstreamCallContext) => callAnthropicMessages(opts),
     callCountTokens: (opts: UpstreamCallContext) =>
       callAnthropicCountTokens({
+        body: opts.body,
         request: opts.request,
         account: opts.account,
         config: opts.config,

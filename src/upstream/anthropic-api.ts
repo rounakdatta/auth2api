@@ -246,6 +246,7 @@ export async function callAnthropicMessages(
 }
 
 export interface CallCountTokensOptions {
+  body?: any;
   request: Request;
   account: AvailableAccount;
   config: Config;
@@ -256,7 +257,7 @@ export async function callAnthropicCountTokens(
   options: CallCountTokensOptions,
 ): Promise<Response> {
   const { request, account, config } = options;
-  const body = request.body ?? {};
+  const body = options.body ?? request.body ?? {};
   const url = `${BASE_URL}/v1/messages/count_tokens?beta=true`;
   const model = body?.model || "claude-sonnet-4-6";
   const apiKeyHash = hashApiKey(extractApiKey(request.headers));

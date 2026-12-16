@@ -502,14 +502,52 @@ test("openaiToAnthropic translates system messages", () => {
   assert.equal(result.messages.length, 1);
 });
 
-test("openaiToAnthropic translates reasoning_effort to thinking", () => {
-  const result = openaiToAnthropic({
-    model: "sonnet",
-    reasoning_effort: "high",
-    messages: [{ role: "user", content: "hi" }],
+test("openaiToAnthropic translates reasoning_effort to what the model takes", () => {
+  const ask = (model: string, reasoning_effort: string, extra: object = {}) => {
+    const messages = [{ role: "user", content: "hi" }];
+    const { thinking, output_config, max_tokens } = openaiToAnthropic({
+      model,
+      reasoning_effort,
+      messages,
+      max_tokens: 600,
+      ...extra,
+    });
+    return { thinking, output_config, max_tokens };
+  };
+  // Claude 5 and later: an effort.
+  assert.deepEqual(ask("claude-opus-5-5", "high"), {
+    thinking: undefined,
+    output_config: { effort: "high" },
+    max_tokens: 28672,
   });
-  assert.equal(result.thinking.type, "enabled");
-  assert.equal(result.thinking.budget_tokens, 24576);
+  assert.equal(ask("claude-sonnet-5", "minimal").output_config.effort, "low");
+  // Before: a budget, never under the least Anthropic takes.
+  assert.deepEqual(ask("claude-haiku-4-5", "minimal"), {
+    thinking: { type: "enabled", budget_tokens: 1024 },
+    output_config: undefined,
+    max_tokens: 5120,
+  });
+  assert.equal(ask("claude-opus-4-8", "high").thinking.budget_tokens, 24576);
+  // None is none, for either: some models refuse it, and say so.
+  for (const model of ["claude-opus-5-5", "claude-haiku-4-5"]) {
+    assert.deepEqual(ask(model, "none"), {
+      thinking: { type: "disabled" },
+      output_config: undefined,
+      max_tokens: 600,
+    });
+  }
+  // Along with a schema.
+  const schema = { type: "object" };
+  const { output_config } = ask("claude-opus-5-5", "low", {
+    response_format: {
+      type: "json_schema",
+      json_schema: { name: "x", schema },
+    },
+  });
+  assert.deepEqual(output_config, {
+    effort: "low",
+    format: { type: "json_schema", schema },
+  });
 });
 
 test("openaiToAnthropic translates tools", () => {
@@ -570,8 +608,11 @@ test("openaiToAnthropic translates response_format json_schema", () => {
       },
     },
   });
-  assert.equal(result.output_config.format.type, "json_schema");
-  assert.equal(result.output_config.format.name, "test");
+  // Without its name, which Anthropic refuses.
+  assert.deepEqual(result.output_config.format, {
+    type: "json_schema",
+    schema: { type: "object", properties: { name: { type: "string" } } },
+  });
 });
 
 test("openaiToAnthropic translates tool role messages", () => {
@@ -868,9 +909,11 @@ test("responsesToAnthropic translates reasoning with summary", () => {
     input: [{ role: "user", content: "hi" }],
     reasoning: { effort: "high", summary: "concise" },
   });
-  assert.equal(result.thinking.type, "enabled");
-  assert.equal(result.thinking.budget_tokens, 24576);
-  assert.equal(result.thinking.display, "summarized");
+  assert.deepEqual(result.output_config, { effort: "high" });
+  assert.deepEqual(result.thinking, {
+    type: "adaptive",
+    display: "summarized",
+  });
 });
 
 test("anthropicToResponses translates basic response", () => {
@@ -1004,7 +1047,7 @@ test("anthropicSSEToResponses handles message_stop with usage", () => {
     usage,
   );
   assert.ok(events.some((e) => e.includes("response.completed")));
-  assert.ok(events.some((e) => e.includes("response.done")));
+  assert.equal(events.length, 1, "nothing after it that the API does not have");
   assert.ok(events.some((e) => e.includes('"input_tokens":100')));
 });
 

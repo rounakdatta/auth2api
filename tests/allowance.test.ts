@@ -636,10 +636,104 @@ test("a spent account's 429 is served by the other account, and the spent one si
   }
 });
 
-test("Codex accounts keep the old backoff on a 429, whatever its Retry-After", async () => {
+// ══════════════════════════════════════════════════
+// The same, as ChatGPT says it
+// ══════════════════════════════════════════════════
+
+/** A ChatGPT Team account's headers, as Codex gets them. */
+function codexHeaders(
+  opts: {
+    used5h?: number;
+    used7d?: number;
+    refill5h?: number;
+    refill7d?: number;
+    credits?: string;
+  } = {},
+): Headers {
+  const now = Date.now() / 1000;
+  return new Headers({
+    "x-codex-active-limit": "premium",
+    "x-codex-plan-type": "team",
+    "x-codex-primary-used-percent": String(opts.used5h ?? 4),
+    "x-codex-primary-window-minutes": "300",
+    "x-codex-primary-reset-at": String(
+      Math.round(opts.refill5h ?? now + (3 * HOUR) / 1000),
+    ),
+    "x-codex-secondary-used-percent": String(opts.used7d ?? 12),
+    "x-codex-secondary-window-minutes": "10080",
+    "x-codex-secondary-reset-at": String(
+      Math.round(opts.refill7d ?? now + (3 * DAY) / 1000),
+    ),
+    "x-codex-credits-has-credits": opts.credits ?? "True",
+    "x-codex-credits-unlimited": "False",
+    "x-codex-credits-balance": "",
+  });
+}
+
+test("reads a ChatGPT account's allowance into the same shape", () => {
+  const refill5h = NOW / 1000 + 3600;
+  const refill7d = NOW / 1000 + 86400;
+  assert.deepEqual(
+    readAllowance(codexHeaders({ refill5h, refill7d }), NOW),
+    {
+      status: "allowed",
+      claim: null,
+      resetsAt: null,
+      windows: {
+        "5h": { utilization: 0.04, resetsAt: refill5h * 1000, status: "allowed" },
+        "7d": { utilization: 0.12, resetsAt: refill7d * 1000, status: "allowed" },
+      },
+      overage: "allowed",
+      observedAt: NOW,
+    },
+  );
+});
+
+test("a spent ChatGPT window refills with the last of those spent", () => {
+  const refill5h = NOW / 1000 + 3600;
+  const refill7d = NOW / 1000 + 86400;
+  const five = codexHeaders({ used5h: 100, refill5h, refill7d });
+  assert.equal(readAllowance(five, NOW)!.status, "rejected");
+  assert.equal(readAllowance(five, NOW)!.resetsAt, refill5h * 1000);
+  const both = codexHeaders({ used5h: 100, used7d: 100, refill5h, refill7d });
+  assert.equal(readAllowance(both, NOW)!.resetsAt, refill7d * 1000);
+  // Credits or no credits: were they taking over, this would not be a 429.
+  assert.equal(rateLimitedUntil(five, NOW), refill5h * 1000);
+  assert.equal(rateLimitedUntil(both, NOW), refill7d * 1000);
+});
+
+test("a ChatGPT 429 that names its refill only in the body is out until then", () => {
+  const body = JSON.stringify({
+    error: { type: "usage_limit_reached", resets_at: NOW / 1000 + 7200 },
+  });
+  assert.equal(rateLimitedUntil(new Headers(), NOW, body), NOW + 2 * HOUR);
+});
+
+test("a burst 429 from ChatGPT, with allowance left, waits for its Retry-After", () => {
+  const headers = codexHeaders();
+  headers.set("retry-after", "30");
+  assert.equal(rateLimitedUntil(headers, NOW), NOW + 30_000);
+});
+
+test("a ChatGPT account on paid credits gives way to one with plan allowance", () =>
+  withManager(
+    ["a@x.test", "b@x.test"],
+    (manager) => {
+      manager.recordAllowance("a@x.test", codexHeaders({ refill7d: undefined }));
+      manager.recordAllowance("b@x.test", codexHeaders({ used5h: 100 }));
+      assert.equal(pick(manager), "a@x.test");
+      manager.recordAllowance("a@x.test", codexHeaders({ used7d: 100 }));
+      manager.recordAllowance("b@x.test", codexHeaders());
+      assert.equal(pick(manager), "b@x.test");
+    },
+    "codex",
+  ));
+
+test("a ChatGPT 429 benches the account for as long as it says", async () => {
   const { manager, cleanup } = makeManager(["a@x.test", "b@x.test"], "codex");
   try {
     const before = Date.now();
+    const served: string[] = [];
     await proxyWithRetry("Test", mockResponse(), { debug: "off" } as any, {
       manager,
       upstream: async (account) =>
@@ -649,10 +743,13 @@ test("Codex accounts keep the old backoff on a 429, whatever its Retry-After", a
               headers: { "retry-after": "7200" },
             })
           : new Response("{}", { status: 200 }),
-      success: async () => {},
+      success: async (_upstream, account) => {
+        served.push(account.token.email);
+      },
     });
+    assert.deepEqual(served, ["b@x.test"]);
     const until = snapshot(manager, "a@x.test").cooldownUntil;
-    assert.ok(until >= before + MINUTE && until <= Date.now() + MINUTE);
+    assert.ok(until >= before + 2 * HOUR && until <= Date.now() + 2 * HOUR);
   } finally {
     cleanup();
   }
